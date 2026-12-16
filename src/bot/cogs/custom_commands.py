@@ -26,7 +26,7 @@ class CustomCommandsCog(commands.Cog, name="Custom Commands"):
                 "trigger_word": trigger,
                 "response_text": response
             }
-            res = await asyncio.to_thread(db_client.supabase.table("custom_commands").upsert(data, on_conflict="guild_id,trigger_word").execute)
+            res = await asyncio.to_thread(db_client.table("custom_commands").upsert(data, on_conflict="guild_id,trigger_word").execute)
             if res.data:
                 await asyncio.to_thread(db_client.clear_guild_cache, str(ctx.guild.id))
                 await ctx.send(embed=discord.Embed(description=f"[OK] Added custom command: `{trigger}`", color=discord.Color.green()))
@@ -40,7 +40,7 @@ class CustomCommandsCog(commands.Cog, name="Custom Commands"):
     async def cc_remove(self, ctx: commands.Context, trigger: str):
         trigger = trigger.lower()
         try:
-            res = await asyncio.to_thread(db_client.supabase.table("custom_commands").delete().eq("guild_id", str(ctx.guild.id)).eq("trigger_word", trigger).execute)
+            res = await asyncio.to_thread(db_client.table("custom_commands").delete().eq("guild_id", str(ctx.guild.id)).eq("trigger_word", trigger).execute)
             if res.data:
                 await asyncio.to_thread(db_client.clear_guild_cache, str(ctx.guild.id))
                 await ctx.send(embed=discord.Embed(description=f"[OK] Removed custom command: `{trigger}`", color=discord.Color.green()))
@@ -52,7 +52,7 @@ class CustomCommandsCog(commands.Cog, name="Custom Commands"):
     @cc_group.command(name="list", description="List all custom commands.")
     async def cc_list(self, ctx: commands.Context):
         try:
-            res = await asyncio.to_thread(db_client.supabase.table("custom_commands").select("trigger_word").eq("guild_id", str(ctx.guild.id)).execute)
+            res = await asyncio.to_thread(db_client.table("custom_commands").select("trigger_word").eq("guild_id", str(ctx.guild.id)).execute)
             if not res.data:
                 return await ctx.send("No custom commands found for this server.")
             

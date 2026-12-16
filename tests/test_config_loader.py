@@ -6,6 +6,27 @@ from unittest.mock import MagicMock, patch
 class TestTablesAndConfigLoader(unittest.TestCase):
     def setUp(self):
         self._env_backup = os.environ.copy()
+        for k in (
+            "SUPABASE_URL",
+            "SUPABASE_SERVICE_ROLE_KEY",
+            "SUPABASE_SECRET_KEY",
+            "DISCORD_APP_ID",
+            "DISCORD_BOT_TOKEN",
+            "DISCORD_CLIENT_SECRET",
+            "FLASK_SECRET_KEY",
+            "DEVELOPER_ID",
+            "HOST",
+            "PORT",
+            "HOST_URL",
+            "DISCORD_REDIRECT_URI",
+            "SELF_URL",
+            "AWAKE_URL",
+            "SUPABASE_STORAGE_BUCKET",
+            "BYPASS_DISCORD",
+            "VERCEL",
+            "RENDER",
+        ):
+            os.environ.pop(k, None)
 
     def tearDown(self):
         os.environ.clear()
