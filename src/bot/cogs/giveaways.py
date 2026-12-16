@@ -1,5 +1,5 @@
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from discord import app_commands
 import random
 import asyncio
@@ -203,10 +203,40 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.active_giveaways = {}  # message_id -> asyncio.Task
+        self._starting_pending = set()  # db_id values already claimed
 
     async def cog_load(self):
-        # Schedule startup load task
+        # Schedule startup load task and remote pending giveaway poller
         asyncio.create_task(self._load_active_giveaways())
+        self.pending_giveaways_loop.start()
+
+    def cog_unload(self):
+        if self.pending_giveaways_loop.is_running():
+            self.pending_giveaways_loop.cancel()
+
+    @tasks.loop(seconds=20)
+    async def pending_giveaways_loop(self):
+        if self.bot.is_ready():
+            await self._poll_pending_giveaways()
+
+    async def _poll_pending_giveaways(self):
+        try:
+            res = await asyncio.to_thread(
+                db_client.table("giveaways").select("id, message_id, embed_config").eq("message_id", "pending").execute
+            )
+            for row in res.data or []:
+                db_id = str(row.get("id") or "")
+                embed_cfg = row.get("embed_config") or {}
+                if not db_id or embed_cfg.get("ended") or db_id in self._starting_pending:
+                    continue
+                self._starting_pending.add(db_id)
+                try:
+                    await self.start_dashboard_giveaway(db_id)
+                except Exception:
+                    self._starting_pending.discard(db_id)
+                    raise
+        except Exception as exc:
+            print("Error polling pending giveaways:", exc)
 
     async def _load_active_giveaways(self):
         await self.bot.wait_until_ready()
