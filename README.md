@@ -66,34 +66,33 @@ cd Kaizo-Discord-Bot
 pip install -r requirements.txt
 ```
 
-### 4. Configuration
-Copy the example environment template:
-```bash
-cp .env.example .env
-```
-Fill in the `.env` file with your credentials:
-```env
-DISCORD_APP_ID=your_discord_app_id
-DISCORD_BOT_TOKEN=your_discord_bot_token
-DISCORD_CLIENT_SECRET=your_discord_client_secret
+### 4. Supabase Database Setup & Minimal `.env`
+1. Run [supabase_master.sql](supabase_master.sql) in your Supabase SQL Editor (or run [supabase_migrate_k_prefix.sql](supabase_migrate_k_prefix.sql) first if upgrading an existing unprefixed database). All tables use the `k_` prefix (`k_config`, `k_bot_tasks`, `k_guild_settings`, etc.).
+2. Copy the example environment template:
+   ```bash
+   cp .env.example .env
+   ```
+   Fill in **only** your Supabase credentials in `.env`:
+   ```env
+   SUPABASE_URL=your_supabase_url
+   SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
+   ```
+3. Seed Discord & dashboard secrets into `k_config` (stored in Supabase with RLS enabled):
+   ```bash
+   python scripts/seed_k_config.py --set DISCORD_BOT_TOKEN=... --set DISCORD_APP_ID=... --set DISCORD_CLIENT_SECRET=... --set FLASK_SECRET_KEY=... --set HOST_URL=https://your-panel.vercel.app --set DEVELOPER_ID=...
+   ```
 
-SUPABASE_URL=your_supabase_url
-SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
-
-HOST=127.0.0.1
-PORT=8000
-DEVELOPER_ID=your_discord_user_id
-```
-
-### 5. Run the Bot & Dashboard
-```bash
-python main.py
-```
-
-To run only the Discord bot without the web server:
-```bash
-python bot.py
-```
+### 5. Run the Bot (Wispbyte) & Control Panel (`kserver/` on Render or Vercel)
+- **Bot only (Wispbyte / default):**
+  ```bash
+  python main.py
+  ```
+- **Standalone Web Control Panel (`kserver/` on Render or Vercel):**
+  Deploy the `kserver/` folder (set Root Directory to `kserver`) with only `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in environment variables. See [kserver/README.md](kserver/README.md).
+- **Combined local mode (legacy):**
+  ```bash
+  python main.py --mode all
+  ```
 
 ---
 
