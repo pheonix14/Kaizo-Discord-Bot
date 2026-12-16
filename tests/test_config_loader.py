@@ -156,6 +156,18 @@ class TestTablesAndConfigLoader(unittest.TestCase):
         with self.assertRaises(ValueError):
             config.validate_config("web")
 
+    def test_main_run_mode_cli_and_env(self):
+        import main as bot_main
+
+        self.assertEqual(bot_main.resolve_run_mode([]), "bot")
+        self.assertEqual(bot_main.resolve_run_mode(["--mode", "all"]), "all")
+        os.environ["RUN_MODE"] = "all"
+        self.assertEqual(bot_main.resolve_run_mode([]), "all")
+        os.environ["RUN_MODE"] = "bot"
+        self.assertEqual(bot_main.resolve_run_mode(["--mode", "all"]), "all")
+        with self.assertRaises(SystemExit):
+            bot_main.resolve_run_mode(["--mode", "invalid"])
+
 
 if __name__ == "__main__":
     unittest.main()

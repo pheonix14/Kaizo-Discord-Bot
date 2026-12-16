@@ -25,9 +25,8 @@ from flask import (
     session,
 )
 
-from supabase import create_client, Client
-
 from src import config
+from src.db import client as db_client
 
 # ---------------------------------------------------------------------------
 # Configuration & Logging
@@ -57,11 +56,11 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 
 # Use a stable, explicitly-set secret key – never fall back to a random value
 # because a new random key on restart invalidates all existing sessions.
-app.secret_key = os.getenv("FLASK_SECRET_KEY")
+app.secret_key = config.FLASK_SECRET_KEY
 if not app.secret_key:
-    logger.critical(
-        "FLASK_SECRET_KEY env var is not set! "
-        "Sessions will break on every restart. Set it in Render env vars."
+    logger.warning(
+        "FLASK_SECRET_KEY is not set in k_config/env! "
+        "Sessions will break on every restart until configured."
     )
     app.secret_key = secrets.token_hex(32)  # emergency fallback only
 
@@ -77,7 +76,7 @@ def inject_globals():
 # Supabase client
 # ---------------------------------------------------------------------------
 
-supabase:Client = create_client(config.SUPABASE_URL, config.SUPABASE_SERVICE_ROLE_KEY)
+supabase = db_client.supabase
 
 import datetime
 
@@ -98,7 +97,7 @@ def load_telemetry():
     
     # Try fetching from Supabase
     try:
-        resp = supabase.from_("awake_telemetry").select("*").execute()
+        resp = db_client.table("awake_telemetry").select("*").execute()
         if resp.data:
             data = {}
             for row in resp.data:
@@ -137,7 +136,7 @@ def save_telemetry(data):
                 "peers": info.get("peers", []),
                 "is_active": info.get("is_active", True)
             }
-            supabase.from_("awake_telemetry").upsert(db_payload).execute()
+            db_client.table("awake_telemetry").upsert(db_payload).execute()
     except Exception as e:
         logger.warning(f"Failed to sync telemetry to Supabase: {e}")
 
@@ -207,10 +206,10 @@ def get_redirect_uri() -> str:
     2. HOST_URL env var + /callback  (set HOST_URL=https://kaizer-k5.onrender.com on Render)
     3. Dynamically from request – only reliable on local HTTP, NOT behind a reverse proxy.
     """
-    env_redirect = os.getenv("DISCORD_REDIRECT_URI")
+    env_redirect = config.DISCORD_REDIRECT_URI
     if env_redirect:
         return env_redirect.rstrip("/")
-    host_url = os.getenv("HOST_URL")
+    host_url = config.HOST_URL
     if host_url:
         return host_url.rstrip("/") + "/callback"
     # Last-resort: derive from the request (only works correctly on local dev)
@@ -269,7 +268,7 @@ def get_user_guilds(token: str) -> list:
                 })
         if not guilds:
             try:
-                db_resp = supabase.from_("guild_settings").select("guild_id").execute()
+                db_resp = db_client.table("guild_settings").select("guild_id").execute()
                 if db_resp.data:
                     for item in db_resp.data:
                         gid = item.get("guild_id")
@@ -335,7 +334,7 @@ def index():
 def login():
     from src import config
     if getattr(config, 'BYPASS_DISCORD', False):
-        is_https = request.scheme == "https" or os.getenv("HOST_URL", "").startswith("https")
+        is_https = request.scheme == "https" or (config.HOST_URL or "").startswith("https")
         session_payload = json.dumps({"expires": time.time() + 30 * 24 * 3600})
         resp = make_response(redirect("/dashboard?login=success"))
         resp.set_cookie(
@@ -366,7 +365,7 @@ def login():
     # Store state in a temporary signed cookie (expires in 10 min)
     # SameSite=None + Secure=True is REQUIRED for OAuth cross-site cookies over HTTPS.
     # The browser drops SameSite=Lax cookies on the redirect back from Discord (cross-site POST/redirect).
-    is_https = request.scheme == "https" or os.getenv("HOST_URL", "").startswith("https")
+    is_https = request.scheme == "https" or (config.HOST_URL or "").startswith("https")
     payload = json.dumps({"state": state, "expires": time.time() + 600})
     resp.set_cookie(
         "oauth_state", payload,
@@ -396,7 +395,7 @@ def callback():
     import requests
     # Use os.getenv directly – works both locally (via .env loaded at startup) and on Render (env vars).
     # The old dotenv_values() re-read from disk does NOT work on Render (no .env file present).
-    client_secret = os.getenv("DISCORD_CLIENT_SECRET") or config.DISCORD_CLIENT_SECRET
+    client_secret = config.DISCORD_CLIENT_SECRET
     redirect_uri = get_redirect_uri()
     logger.info(f"[OAuth callback] Using redirect_uri: {redirect_uri}")
 
@@ -418,7 +417,7 @@ def callback():
     access_token = token_json["access_token"]
     # Store in cookie (signed, HTTP-only)
     # On HTTPS (Render), cookies MUST be Secure + SameSite=None for OAuth cross-site flow.
-    is_https = request.scheme == "https" or os.getenv("HOST_URL", "").startswith("https")
+    is_https = request.scheme == "https" or (config.HOST_URL or "").startswith("https")
     session_payload = json.dumps({"expires": time.time() + 30 * 24 * 3600})
     resp = make_response(redirect("/dashboard?login=success"))
     resp.set_cookie(
@@ -446,7 +445,7 @@ def callback():
 @app.route("/logout")
 def logout():
     resp = make_response(redirect("/"))
-    is_https = request.scheme == "https" or os.getenv("HOST_URL", "").startswith("https")
+    is_https = request.scheme == "https" or (config.HOST_URL or "").startswith("https")
     for cookie in ["session", "discord_token", "oauth_state"]:
         # Must specify same SameSite/Secure attributes used when setting the cookie
         resp.delete_cookie(
@@ -490,7 +489,7 @@ def dashboard():
             pass
     if "guild_id" in session_data:
         del session_data["guild_id"]
-        is_https = request.scheme == "https" or os.getenv("HOST_URL", "").startswith("https")
+        is_https = request.scheme == "https" or (config.HOST_URL or "").startswith("https")
         resp = make_response(render_template("dashboard.html", user=user))
         resp.set_cookie(
             "session", json.dumps(session_data),
@@ -524,7 +523,7 @@ def server_dashboard(guild_id):
     
     from src.bot.admin_utils import is_developer
     is_dev = is_developer(user.get("id"))
-    is_https = request.scheme == "https" or os.getenv("HOST_URL", "").startswith("https")
+    is_https = request.scheme == "https" or (config.HOST_URL or "").startswith("https")
     resp = make_response(render_template("server.html", user=user, guild_id=guild_id, is_developer=is_dev))
     resp.set_cookie(
         "session", json.dumps(session_data),
@@ -670,7 +669,7 @@ def api_guild_logs_by_id(guild_id):
     if not verify_session():
         return jsonify({"error": "unauthorized"}), 401
     try:
-        resp = supabase.from_("protection_logs").select("*").eq("guild_id", guild_id).order("created_at", desc=True).limit(50).execute()
+        resp = db_client.table("protection_logs").select("*").eq("guild_id", guild_id).order("created_at", desc=True).limit(50).execute()
         return jsonify(resp.data or [])
     except Exception as e:
         logger.error(f"Failed to fetch protection logs for guild {guild_id}: {e}")
@@ -711,14 +710,14 @@ def api_me_guilds():
 def api_guild(guild_id):
     if not verify_session():
         return jsonify({"error": "unauthorized"}), 401
-    resp = supabase.from_("guild_configs").select("*").eq("guild_id", guild_id).execute()
+    resp = db_client.table("guild_configs").select("*").eq("guild_id", guild_id).execute()
     return jsonify(resp.data[0] if resp.data else {})
 
 @app.route("/api/guild/<guild_id>/commands")
 def api_guild_commands(guild_id):
     if not verify_session():
         return jsonify({"error": "unauthorized"}), 401
-    resp = supabase.from_("command_configs").select("*").eq("guild_id", guild_id).execute()
+    resp = db_client.table("command_configs").select("*").eq("guild_id", guild_id).execute()
     return jsonify(resp.data or [])
 
 @app.route("/api/guild/<guild_id>/command/<command_name>", methods=["PATCH"])
@@ -733,14 +732,14 @@ def api_guild_command_patch(guild_id, command_name):
     
     try:
         # Check if exists
-        resp = supabase.from_("command_configs").select("*").eq("guild_id", guild_id).eq("command_name", command_name).execute()
+        resp = db_client.table("command_configs").select("*").eq("guild_id", guild_id).eq("command_name", command_name).execute()
         if resp.data:
-            res = supabase.from_("command_configs").update(payload).eq("guild_id", guild_id).eq("command_name", command_name).execute()
+            res = db_client.table("command_configs").update(payload).eq("guild_id", guild_id).eq("command_name", command_name).execute()
             print(f"\033[95m[UI SUCCESS] Updated existing config for '{command_name}'\033[0m")
         else:
             payload["guild_id"] = guild_id
             payload["command_name"] = command_name
-            res = supabase.from_("command_configs").insert(payload).execute()
+            res = db_client.table("command_configs").insert(payload).execute()
             print(f"\033[95m[UI SUCCESS] Inserted new config for '{command_name}'\033[0m")
         from src.db.client import clear_guild_cache
         clear_guild_cache(guild_id)
@@ -754,7 +753,7 @@ def api_guild_settings(guild_id):
     if not verify_session():
         return jsonify({"error": "unauthorized"}), 401
     if request.method == "GET":
-        resp = supabase.from_("guild_settings").select("*").eq("guild_id", guild_id).execute()
+        resp = db_client.table("guild_settings").select("*").eq("guild_id", guild_id).execute()
         data = resp.data[0] if resp.data else {}
         warn_th = data.get("warn_thresholds") or {}
         if isinstance(warn_th, str):
@@ -870,7 +869,7 @@ def api_guild_settings(guild_id):
         if eco_data or category == "economy_general":
             eco_data["economy_enabled"] = True  # Forced compulsory
             existing_warn_th = {}
-            resp = supabase.from_("guild_settings").select("warn_thresholds").eq("guild_id", guild_id).execute()
+            resp = db_client.table("guild_settings").select("warn_thresholds").eq("guild_id", guild_id).execute()
             if resp.data:
                 existing_warn_th = resp.data[0].get("warn_thresholds") or {}
                 if isinstance(existing_warn_th, str):
@@ -919,7 +918,7 @@ def api_guild_settings(guild_id):
             
             # Save enabled state in warn_thresholds JSONB
             existing_warn_th = {}
-            resp = supabase.from_("guild_settings").select("warn_thresholds").eq("guild_id", guild_id).execute()
+            resp = db_client.table("guild_settings").select("warn_thresholds").eq("guild_id", guild_id).execute()
             if resp.data:
                 existing_warn_th = resp.data[0].get("warn_thresholds") or {}
                 if isinstance(existing_warn_th, str):
@@ -972,7 +971,7 @@ def api_guild_settings(guild_id):
                 
         if music_data or category == "music_general" or (category and category.startswith("music_")):
             existing_warn_th = {}
-            resp = supabase.from_("guild_settings").select("warn_thresholds").eq("guild_id", guild_id).execute()
+            resp = db_client.table("guild_settings").select("warn_thresholds").eq("guild_id", guild_id).execute()
             if resp.data:
                 existing_warn_th = resp.data[0].get("warn_thresholds") or {}
                 if isinstance(existing_warn_th, str):
@@ -1017,13 +1016,13 @@ def api_guild_settings(guild_id):
         }
         db_payload = {k: v for k, v in payload.items() if k in VALID_SETTINGS_COLUMNS}
 
-        resp = supabase.from_("guild_settings").select("*").eq("guild_id", guild_id).execute()
+        resp = db_client.table("guild_settings").select("*").eq("guild_id", guild_id).execute()
         try:
             if resp.data:
-                res = supabase.from_("guild_settings").update(db_payload).eq("guild_id", guild_id).execute()
+                res = db_client.table("guild_settings").update(db_payload).eq("guild_id", guild_id).execute()
             else:
                 db_payload["guild_id"] = guild_id
-                res = supabase.from_("guild_settings").insert(db_payload).execute()
+                res = db_client.table("guild_settings").insert(db_payload).execute()
             from src.db.client import clear_guild_cache
             clear_guild_cache(guild_id)
             return jsonify({"success": True, "message": f"{category.capitalize() + ' s' if category else 'S'}ettings saved successfully!"}), 200
@@ -1171,7 +1170,7 @@ def api_guild_reaction_roles(guild_id):
     }
     
     try:
-        res = supabase.from_("reaction_roles").insert(db_payload).execute()
+        res = db_client.table("reaction_roles").insert(db_payload).execute()
         return jsonify({"success": True, "message": "Reaction role added successfully!"}), 200
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
@@ -1312,7 +1311,7 @@ def api_guild_send_embed_roles(guild_id):
                         "role_id": btn.get("role_id"),
                         "emoji": f"BUTTON:{json.dumps(btn)}"
                     }
-                    supabase.from_("reaction_roles").insert(db_payload).execute()
+                    db_client.table("reaction_roles").insert(db_payload).execute()
                     
             return {"success": True, "message_id": str(sent_msg.id)}
         except Exception as send_err:
@@ -1334,7 +1333,7 @@ def api_guild_tempvcs(guild_id):
         return jsonify({"success": False, "error": "unauthorized"}), 401
     
     try:
-        res = supabase.from_("temp_voice_channels").select("*").eq("guild_id", guild_id).execute()
+        res = db_client.table("temp_voice_channels").select("*").eq("guild_id", guild_id).execute()
         return jsonify({"success": True, "data": res.data or []}), 200
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
@@ -1552,7 +1551,7 @@ def api_guild_server_action(guild_id):
                 f"counter_{stat_type}_chan_id": str(chan.id),
                 f"counter_{stat_type}_fmt": stat_format
             }
-            supabase.from_("guild_settings").update(db_payload).eq("guild_id", guild_id).execute()
+            db_client.table("guild_settings").update(db_payload).eq("guild_id", guild_id).execute()
             from src.db.client import clear_guild_cache
             clear_guild_cache(guild_id)
             
@@ -1578,7 +1577,7 @@ def api_guild_server_action(guild_id):
             f"counter_{stat_type}_fmt": None
         }
         try:
-            supabase.from_("guild_settings").update(db_payload).eq("guild_id", guild_id).execute()
+            db_client.table("guild_settings").update(db_payload).eq("guild_id", guild_id).execute()
             from src.db.client import clear_guild_cache
             clear_guild_cache(guild_id)
             return jsonify({"success": True, "message": f"Successfully removed {stat_type} configuration."}), 200
@@ -1754,7 +1753,7 @@ def api_guild_server_action(guild_id):
             
             # Save it to guild_settings
             db_payload = {"mute_role": str(role.id)}
-            supabase.from_("guild_settings").update(db_payload).eq("guild_id", guild_id).execute()
+            db_client.table("guild_settings").update(db_payload).eq("guild_id", guild_id).execute()
             from src.db.client import clear_guild_cache
             clear_guild_cache(guild_id)
             
@@ -1792,7 +1791,7 @@ def api_guild_server_action(guild_id):
             
             # Save it to guild_settings
             db_payload = {"mod_log_channel": str(channel.id)}
-            supabase.from_("guild_settings").update(db_payload).eq("guild_id", guild_id).execute()
+            db_client.table("guild_settings").update(db_payload).eq("guild_id", guild_id).execute()
             from src.db.client import clear_guild_cache
             clear_guild_cache(guild_id)
             
@@ -1840,7 +1839,7 @@ def api_guild_server_action(guild_id):
                 "temp_vc_lobby": str(channel.id),
                 "temp_vc_category": str(category.id)
             }
-            supabase.from_("guild_settings").update(db_payload).eq("guild_id", guild_id).execute()
+            db_client.table("guild_settings").update(db_payload).eq("guild_id", guild_id).execute()
             from src.db.client import clear_guild_cache
             clear_guild_cache(guild_id)
             
@@ -2261,11 +2260,11 @@ def api_guild_custom_commands(guild_id):
     
     try:
         # Update if exists, else insert
-        resp = supabase.from_("custom_commands").select("*").eq("guild_id", guild_id).eq("trigger_word", trigger_word).execute()
+        resp = db_client.table("custom_commands").select("*").eq("guild_id", guild_id).eq("trigger_word", trigger_word).execute()
         if resp.data:
-            supabase.from_("custom_commands").update(db_payload).eq("guild_id", guild_id).eq("trigger_word", trigger_word).execute()
+            db_client.table("custom_commands").update(db_payload).eq("guild_id", guild_id).eq("trigger_word", trigger_word).execute()
         else:
-            supabase.from_("custom_commands").insert(db_payload).execute()
+            db_client.table("custom_commands").insert(db_payload).execute()
             
         from src.db import client as db_client
         db_client.clear_guild_cache(guild_id)
@@ -2279,7 +2278,7 @@ def api_guild_get_custom_commands(guild_id):
     if not verify_session():
         return jsonify({"success": False, "error": "unauthorized"}), 401
     try:
-        resp = supabase.from_("custom_commands").select("*").eq("guild_id", guild_id).order("trigger_word").execute()
+        resp = db_client.table("custom_commands").select("*").eq("guild_id", guild_id).order("trigger_word").execute()
         return jsonify({"success": True, "commands": resp.data or []}), 200
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
@@ -2290,7 +2289,7 @@ def api_guild_delete_custom_command(guild_id, trigger_word):
         return jsonify({"success": False, "error": "unauthorized"}), 401
     trigger_word = trigger_word.strip().lower()
     try:
-        supabase.from_("custom_commands").delete().eq("guild_id", guild_id).eq("trigger_word", trigger_word).execute()
+        db_client.table("custom_commands").delete().eq("guild_id", guild_id).eq("trigger_word", trigger_word).execute()
         
         from src.db import client as db_client
         db_client.clear_guild_cache(guild_id)
@@ -2383,7 +2382,7 @@ def api_guild_giveaways(guild_id):
     }
     
     try:
-        supabase.from_("giveaways").insert(db_payload).execute()
+        db_client.table("giveaways").insert(db_payload).execute()
         
         # Trigger the bot to schedule the giveaway
         from src.bot.engine import bot
@@ -2579,7 +2578,7 @@ def background_ping_loop():
                 time.sleep(30)
                 continue
                 
-            self_url = os.getenv("SELF_URL") or os.getenv("AWAKE_URL")
+            self_url = config.SELF_URL or config.AWAKE_URL
             active_peers = [url for url, info in registry.items() if info.get("is_active", True)]
             
             headers = {
@@ -2618,8 +2617,8 @@ def awake_hook():
     if host and not host.startswith("localhost") and not host.startswith("127.0.0.1"):
         scheme = request.scheme or "https"
         detected_url = f"{scheme}://{host}"
-        if not os.getenv("SELF_URL") and not os.getenv("AWAKE_URL"):
-            os.environ["SELF_URL"] = detected_url
+        if not config.SELF_URL and not config.AWAKE_URL:
+            config.SELF_URL = detected_url
 
     awake_url = request.headers.get("X-Awake-URL") or request.args.get("awake_url")
     peers_raw = request.headers.get("X-Peers") or request.args.get("peers")
@@ -2649,7 +2648,7 @@ def awake_hook():
     if is_json:
         registry = load_telemetry()
         peers_list = [url for url, info in registry.items() if info.get("is_active", True)]
-        self_url = os.getenv("SELF_URL") or os.getenv("AWAKE_URL") or request.host_url.rstrip("/")
+        self_url = config.SELF_URL or config.AWAKE_URL or request.host_url.rstrip("/")
         if self_url not in peers_list:
             peers_list.append(self_url)
             

@@ -19,8 +19,10 @@ socket.getaddrinfo = _patched_getaddrinfo
 # Ignore RequestsDependencyWarning related to urllib3/chardet mismatch
 warnings.filterwarnings("ignore", message=".*urllib3.*")
 
+import argparse
 import asyncio
 import logging
+import os
 import uvicorn
 import errno
 import discord
@@ -111,7 +113,11 @@ async def run_bot():
             logger.warning(f"Error closing bot in finally block: {e}")
 
 
-async def main():
+async def main(mode: str = "bot"):
+    if mode == "bot":
+        await run_bot()
+        return
+
     # Run the web server and bot client concurrently, cleanly shutting down if either stops
     web_task = asyncio.create_task(asyncio.to_thread(run_web))
     bot_task = asyncio.create_task(run_bot())
@@ -160,11 +166,30 @@ def console_listener():
         except Exception:
             pass
 
+def resolve_run_mode(argv=None) -> str:
+    """Resolve runtime mode (`bot` or `all`) from CLI `--mode` or `RUN_MODE` env var."""
+    env_mode = (os.getenv("RUN_MODE") or "bot").strip().lower()
+    if env_mode not in ("bot", "all"):
+        env_mode = "bot"
+    parser = argparse.ArgumentParser(description="Kaizo Bot Runner")
+    parser.add_argument(
+        "--mode",
+        choices=("bot", "all"),
+        default=env_mode,
+        help="Runtime mode: 'bot' (default, for Wispbyte) or 'all' (bot + legacy Flask panel).",
+    )
+    args = parser.parse_args(argv)
+    return args.mode
+
+
 if __name__ == "__main__":
+    run_mode = resolve_run_mode()
+    config.validate_config(run_mode)
+
     listener_thread = threading.Thread(target=console_listener, daemon=True)
     listener_thread.start()
-    
+
     try:
-        asyncio.run(main())
+        asyncio.run(main(run_mode))
     except KeyboardInterrupt:
         logger.info("Project Kaizo shutting down...")

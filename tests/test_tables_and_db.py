@@ -49,6 +49,23 @@ class TestTablesAndDbClient(unittest.TestCase):
                         violations.append(f"{py_file.relative_to(ROOT)}: {name}")
         self.assertEqual(violations, [], f"Unprefixed table calls remain: {violations}")
 
+    def test_no_unprefixed_tables_or_direct_managed_getenv_in_web(self):
+        violations = []
+        managed_getenv_re = re.compile(
+            r'os\.(?:getenv|environ\.get)\(\s*["\']('
+            r'FLASK_SECRET_KEY|DISCORD_CLIENT_SECRET|DISCORD_REDIRECT_URI|HOST_URL|SELF_URL|AWAKE_URL'
+            r')["\']'
+        )
+        for py_file in (SRC_DIR / "web").rglob("*.py"):
+            text = py_file.read_text(encoding="utf-8")
+            for match in LITERAL_TABLE_RE.finditer(text):
+                name = match.group(1)
+                if not name.startswith("k_"):
+                    violations.append(f"table {py_file.relative_to(ROOT)}: {name}")
+            for match in managed_getenv_re.finditer(text):
+                violations.append(f"getenv {py_file.relative_to(ROOT)}: {match.group(1)}")
+        self.assertEqual(violations, [], f"Legacy web violations: {violations}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,7 +27,7 @@ app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="stat
 def get_invite_url(request: Request) -> str:
     client_id = config.DISCORD_APP_ID or "1507250208495505478"
     # Use a configurable redirect URI; fallback to request base URL + /callback
-    redirect_uri = os.getenv("DISCORD_REDIRECT_URI")
+    redirect_uri = config.DISCORD_REDIRECT_URI
     if not redirect_uri:
         base_url = str(request.base_url).rstrip('/')
         redirect_uri = f"{base_url}/callback"
@@ -195,8 +195,8 @@ async def oauth_callback(request: Request, code: Optional[str] = None):
         return response
     # Exchange code for access token
     client_id = config.DISCORD_APP_ID
-    client_secret = os.getenv("DISCORD_CLIENT_SECRET")
-    redirect_uri = os.getenv("DISCORD_REDIRECT_URI") or str(request.base_url).rstrip('/') + "/callback"
+    client_secret = config.DISCORD_CLIENT_SECRET
+    redirect_uri = config.DISCORD_REDIRECT_URI or str(request.base_url).rstrip('/') + "/callback"
     data = {
         "client_id": client_id,
         "client_secret": client_secret,
