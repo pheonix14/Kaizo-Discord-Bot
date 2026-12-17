@@ -229,7 +229,10 @@ def validate_config(mode: str = "bot") -> None:
     if mode in ("bot", "all") and not DISCORD_BOT_TOKEN:
         missing.append("DISCORD_BOT_TOKEN")
     if mode in ("web", "all"):
-        for req in ("FLASK_SECRET_KEY", "DISCORD_APP_ID", "DISCORD_CLIENT_SECRET"):
+        required_web = ["FLASK_SECRET_KEY"]
+        if not BYPASS_DISCORD:
+            required_web.extend(["DISCORD_APP_ID", "DISCORD_CLIENT_SECRET"])
+        for req in required_web:
             if not globals().get(req):
                 missing.append(req)
 
@@ -237,7 +240,7 @@ def validate_config(mode: str = "bot") -> None:
         keys_str = ", ".join(missing)
         raise ValueError(
             f"Missing required {mode} config key(s): {keys_str}. "
-            "Populate Supabase k_config via `python scripts/seed_k_config.py` or set them in environment."
+            "Populate Supabase k_config via `python scripts/seed_k_config.py --set KEY=VALUE` or set them in environment."
         )
 
 

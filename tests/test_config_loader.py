@@ -156,6 +156,15 @@ class TestTablesAndConfigLoader(unittest.TestCase):
         with self.assertRaises(ValueError):
             config.validate_config("web")
 
+        # Local BYPASS_DISCORD=true permits web validation without OAuth creds (FLASK_SECRET_KEY still required)
+        mock_client.table.return_value.select.return_value.execute.return_value = MagicMock(
+            data=[{"key": "FLASK_SECRET_KEY", "value": "secret_123"}]
+        )
+        os.environ["BYPASS_DISCORD"] = "true"
+        with patch("src.config.load_dotenv"):
+            config.reload_config(client=mock_client)
+        config.validate_config("web")
+
     def test_main_run_mode_cli_and_env(self):
         import main as bot_main
 

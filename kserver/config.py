@@ -130,8 +130,9 @@ def reload_config(client: Optional[Client] = None) -> Dict[str, Any]:
     global DISCORD_REDIRECT_URI, SELF_URL, AWAKE_URL, SUPABASE_STORAGE_BUCKET
     global BYPASS_DISCORD, _resolved_values
 
-    if ENV_PATH.exists():
-        load_dotenv(dotenv_path=ENV_PATH, override=False)
+    for env_candidate in (ENV_PATH, KSERVER_ROOT.parent / ".env"):
+        if env_candidate.exists():
+            load_dotenv(dotenv_path=env_candidate, override=False)
 
     url, key = get_bootstrap_supabase_creds()
     SUPABASE_URL = url
@@ -187,7 +188,10 @@ def validate_web_config() -> None:
     url, key = get_bootstrap_supabase_creds()
     if not url or not key:
         raise ValueError("Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SECRET_KEY.")
-    missing = [k for k in ("FLASK_SECRET_KEY", "DISCORD_APP_ID", "DISCORD_CLIENT_SECRET") if not globals().get(k)]
+    required = ["FLASK_SECRET_KEY"]
+    if not BYPASS_DISCORD:
+        required.extend(["DISCORD_APP_ID", "DISCORD_CLIENT_SECRET"])
+    missing = [k for k in required if not globals().get(k)]
     if missing:
         raise ValueError(
             f"Missing required kserver config key(s) in k_config/env: {', '.join(missing)}"

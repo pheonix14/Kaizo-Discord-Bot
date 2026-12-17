@@ -376,6 +376,46 @@ class TestKServerStandalone(unittest.TestCase):
             self.assertEqual(srv.active_sessions, {})
             self.assertFalse(getattr(resp, "cookies_set", []))
 
+    def test_kserver_config_falls_back_to_root_env_and_bypass_validates_locally(self):
+        import importlib
+        import tempfile
+
+        if str(KSERVER_DIR) not in sys.path:
+            sys.path.insert(0, str(KSERVER_DIR))
+        os.environ.pop("SUPABASE_URL", None)
+        os.environ.pop("SUPABASE_SERVICE_ROLE_KEY", None)
+        os.environ.pop("DISCORD_APP_ID", None)
+        os.environ.pop("DISCORD_CLIENT_SECRET", None)
+        os.environ.pop("VERCEL", None)
+        os.environ["BYPASS_DISCORD"] = "true"
+
+        mock_sb = MagicMock()
+        mock_sb.table.return_value.select.return_value.execute.return_value = MagicMock(
+            data=[{"key": "FLASK_SECRET_KEY", "value": "local_flask_secret"}]
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = pathlib.Path(tmpdir)
+            (tmp_root / ".env").write_text(
+                "SUPABASE_URL=https://demo.supabase.co\nSUPABASE_SERVICE_ROLE_KEY=service_secret_123\n",
+                encoding="utf-8",
+            )
+            fake_kserver_root = tmp_root / "kserver"
+            fake_kserver_root.mkdir()
+            sys.modules.pop("config", None)
+            kcfg = importlib.import_module("config")
+            with patch.object(kcfg, "KSERVER_ROOT", fake_kserver_root), patch.object(
+                kcfg, "ENV_PATH", fake_kserver_root / ".env"
+            ), patch("supabase.create_client", return_value=mock_sb):
+                os.environ.pop("SUPABASE_URL", None)
+                os.environ.pop("SUPABASE_SERVICE_ROLE_KEY", None)
+                os.environ.pop("SUPABASE_SECRET_KEY", None)
+                kcfg.reload_config()
+                self.assertEqual(kcfg.SUPABASE_URL, "https://demo.supabase.co")
+                kcfg.validate_web_config()
+                # Reload back to clean env
+                os.environ.clear()
+                os.environ.update(self._env_backup)
+
 
 if __name__ == "__main__":
     unittest.main()

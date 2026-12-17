@@ -63,12 +63,13 @@ class ColorFormatter(logging.Formatter):
         formatter = logging.Formatter(log_fmt)
         return formatter.format(record)
 
-# Configure root logger
+# Configure root logger without adding duplicate handlers on re-import
 root_logger = logging.getLogger()
 root_logger.setLevel(logging.INFO)
-handler = logging.StreamHandler()
-handler.setFormatter(ColorFormatter())
-root_logger.addHandler(handler)
+if not root_logger.handlers:
+    handler = logging.StreamHandler()
+    handler.setFormatter(ColorFormatter())
+    root_logger.addHandler(handler)
 logger = logging.getLogger("kaizo_bot.main")
 
 def run_web():
@@ -158,8 +159,11 @@ def console_listener():
                 break
             cmd = line.strip().lower()
             if cmd == "unlock":
-                config.BYPASS_DISCORD = True
-                logger.info(">>> BYPASS MODE UNLOCKED: Discord login bypassed. <<<")
+                if config._is_cloud_runtime():
+                    logger.warning("Refusing 'unlock' bypass command on cloud runtime.")
+                else:
+                    config.BYPASS_DISCORD = True
+                    logger.info(">>> BYPASS MODE UNLOCKED: Discord login bypassed. <<<")
             elif cmd == "lock":
                 config.BYPASS_DISCORD = False
                 logger.info(">>> BYPASS MODE LOCKED: Normal Discord authentication restored. <<<")
@@ -184,7 +188,11 @@ def resolve_run_mode(argv=None) -> str:
 
 if __name__ == "__main__":
     run_mode = resolve_run_mode()
-    config.validate_config(run_mode)
+    try:
+        config.validate_config(run_mode)
+    except ValueError as exc:
+        logger.error(f"[CONFIG ERROR] {exc}")
+        sys.exit(1)
 
     listener_thread = threading.Thread(target=console_listener, daemon=True)
     listener_thread.start()

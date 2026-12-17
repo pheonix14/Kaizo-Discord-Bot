@@ -82,13 +82,22 @@ pip install -r requirements.txt
    python scripts/seed_k_config.py --set DISCORD_BOT_TOKEN=... --set DISCORD_APP_ID=... --set DISCORD_CLIENT_SECRET=... --set FLASK_SECRET_KEY=... --set HOST_URL=https://your-panel.vercel.app --set DEVELOPER_ID=...
    ```
 
-### 5. Run the Bot (Wispbyte) & Control Panel (`kserver/` on Render or Vercel)
+### 5. Run Locally or Deploy (`Wispbyte` Bot + `kserver/` Control Panel)
+- **Local Windows one-command launchers (auto-uses `.venv`):**
+  ```powershell
+  .\run_bot.bat                 # Start the Discord bot
+  .\run_kserver.bat             # Start kserver control panel on http://127.0.0.1:8000
+  .\run_kserver.bat --bypass    # Local UI preview without Discord OAuth login
+  ```
 - **Bot only (Wispbyte / default):**
   ```bash
   python main.py
   ```
-- **Standalone Web Control Panel (`kserver/` on Render or Vercel):**
-  Deploy the `kserver/` folder (set Root Directory to `kserver`) with only `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in environment variables. See [kserver/README.md](kserver/README.md).
+- **Standalone Web Control Panel (`kserver/` locally, or deploy on Render / Vercel):**
+  ```bash
+  python kserver/app.py         # Or pass --bypass locally for UI preview
+  ```
+  For cloud hosting, deploy the `kserver/` folder (set Root Directory to `kserver`) with only `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in environment variables. See [kserver/README.md](kserver/README.md).
 - **Combined local mode (legacy):**
   ```bash
   python main.py --mode all

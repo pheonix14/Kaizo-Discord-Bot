@@ -1708,6 +1708,33 @@ def health_check():
 
 
 if __name__ == "__main__":
-    config.validate_web_config()
-    logger.info(f"Starting kserver control panel on http://{config.HOST}:{config.PORT}")
-    app.run(host=config.HOST, port=config.PORT, debug=False)
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Kaizo Standalone Control Panel (kserver)")
+    parser.add_argument("--host", default=None, help="Bind host override (default from k_config/env)")
+    parser.add_argument("--port", type=int, default=None, help="Bind port override (default from k_config/env)")
+    parser.add_argument(
+        "--bypass",
+        action="store_true",
+        help="Local dev only: bypass Discord OAuth login for quick UI preview.",
+    )
+    cli_args = parser.parse_args()
+    if cli_args.bypass:
+        if config.is_cloud_runtime():
+            logger.warning("Ignoring --bypass on cloud runtime.")
+        else:
+            config.BYPASS_DISCORD = True
+            logger.info("Local BYPASS_DISCORD enabled via --bypass.")
+
+    try:
+        config.validate_web_config()
+    except ValueError as exc:
+        logger.error(f"[CONFIG ERROR] {exc}")
+        logger.info("Tip: Seed keys with `scripts/seed_k_config.py --set KEY=VALUE`, or pass `--bypass` locally to preview the UI.")
+        sys.exit(1)
+
+    bind_host = cli_args.host or config.HOST
+    bind_port = cli_args.port or config.PORT
+    open_host = "127.0.0.1" if bind_host == "0.0.0.0" else bind_host
+    logger.info(f"Starting kserver control panel on http://{bind_host}:{bind_port} (open http://{open_host}:{bind_port})")
+    app.run(host=bind_host, port=bind_port, debug=False)
