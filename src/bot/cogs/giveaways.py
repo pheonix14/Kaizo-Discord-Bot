@@ -1,5 +1,5 @@
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 from discord import app_commands
 import random
 import asyncio
@@ -25,7 +25,7 @@ class GiveawayView(discord.ui.View):
     async def enter_giveaway_callback(self, interaction: discord.Interaction):
         try:
             # Fetch latest giveaway status from Supabase
-            res = await asyncio.to_thread(db_client.supabase.table("giveaways").select("*").eq("id", self.db_id).execute)
+            res = await asyncio.to_thread(db_client.table("giveaways").select("*").eq("id", self.db_id).execute)
             if not res.data:
                 return await interaction.response.send_message("This giveaway has ended or does not exist.", ephemeral=True)
             
@@ -83,7 +83,7 @@ class GiveawayView(discord.ui.View):
             embed_config["participants"] = participants
             
             # Sync back to Supabase
-            await asyncio.to_thread(db_client.supabase.table("giveaways").update({"embed_config": embed_config}).eq("id", self.db_id).execute)
+            await asyncio.to_thread(db_client.table("giveaways").update({"embed_config": embed_config}).eq("id", self.db_id).execute)
             
             # Send positive feedback to user
             await interaction.response.send_message("[GIVEAWAY] You have successfully entered the giveaway!", ephemeral=True)
@@ -203,15 +203,46 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.active_giveaways = {}  # message_id -> asyncio.Task
+        self._starting_pending = set()  # db_id values already claimed
 
     async def cog_load(self):
-        # Schedule startup load task
+        # Schedule startup load task and remote pending giveaway poller
         asyncio.create_task(self._load_active_giveaways())
+        self.pending_giveaways_loop.start()
+
+    def cog_unload(self):
+        if self.pending_giveaways_loop.is_running():
+            self.pending_giveaways_loop.cancel()
+
+    @tasks.loop(seconds=20)
+    async def pending_giveaways_loop(self):
+        if self.bot.is_ready():
+            await self._poll_pending_giveaways()
+
+    async def _poll_pending_giveaways(self):
+        try:
+            res = await asyncio.to_thread(
+                db_client.table("giveaways").select("id, message_id, embed_config").eq("message_id", "pending").execute
+            )
+            for row in res.data or []:
+                db_id = str(row.get("id") or "")
+                embed_cfg = row.get("embed_config") or {}
+                if not db_id or embed_cfg.get("ended") or db_id in self._starting_pending:
+                    continue
+                self._starting_pending.add(db_id)
+                started = False
+                try:
+                    started = await self.start_dashboard_giveaway(db_id)
+                finally:
+                    if started is False:
+                        self._starting_pending.discard(db_id)
+        except Exception as exc:
+            print("Error polling pending giveaways:", exc)
 
     async def _load_active_giveaways(self):
         await self.bot.wait_until_ready()
         try:
-            res = await asyncio.to_thread(db_client.supabase.table("giveaways").select("*").execute)
+            res = await asyncio.to_thread(db_client.table("giveaways").select("*").execute)
             if not res.data:
                 return
                 
@@ -240,7 +271,9 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
                     asyncio.create_task(self._end_giveaway_persistent(db_id, 0))
                 else:
                     if data["message_id"] == "pending":
-                        asyncio.create_task(self.start_dashboard_giveaway(db_id))
+                        if db_id not in self._starting_pending:
+                            self._starting_pending.add(db_id)
+                            asyncio.create_task(self._run_pending_giveaway(db_id))
                     else:
                         msg_id = int(data["message_id"])
                         task = asyncio.create_task(self._end_giveaway_persistent(db_id, delay))
@@ -248,27 +281,35 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
         except Exception as e:
             print("Error loading active giveaways on startup:", e)
 
-    async def start_dashboard_giveaway(self, db_id: str):
+    async def _run_pending_giveaway(self, db_id: str) -> None:
+        started = False
         try:
-            res = await asyncio.to_thread(db_client.supabase.table("giveaways").select("*").eq("id", db_id).execute)
+            started = await self.start_dashboard_giveaway(db_id)
+        finally:
+            if started is False:
+                self._starting_pending.discard(db_id)
+
+    async def start_dashboard_giveaway(self, db_id: str) -> bool:
+        try:
+            res = await asyncio.to_thread(db_client.table("giveaways").select("*").eq("id", db_id).execute)
             if not res.data:
-                return
+                return False
             data = res.data[0]
             
             guild_id = int(data["guild_id"])
             channel_id = int(data["channel_id"])
             guild = self.bot.get_guild(guild_id)
             if not guild:
-                return
+                return False
             channel = guild.get_channel(channel_id)
             if not channel:
-                return
+                return False
                 
             embed_config = data.get("embed_config") or {}
             if "participants" not in embed_config:
                 embed_config["participants"] = []
                 # Sync back to Supabase
-                await asyncio.to_thread(db_client.supabase.table("giveaways").update({"embed_config": embed_config}).eq("id", db_id).execute)
+                await asyncio.to_thread(db_client.table("giveaways").update({"embed_config": embed_config}).eq("id", db_id).execute)
                 
             title = embed_config.get("title") or "[GIVEAWAY] GIVEAWAY [GIVEAWAY]"
             end_dt = datetime.datetime.fromisoformat(data["end_time"].replace("Z", "+00:00"))
@@ -304,7 +345,7 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
             self.bot.add_view(view)
             
             # Save message ID
-            await asyncio.to_thread(db_client.supabase.table("giveaways").update({"message_id": str(msg.id)}).eq("id", db_id).execute)
+            await asyncio.to_thread(db_client.table("giveaways").update({"message_id": str(msg.id)}).eq("id", db_id).execute)
             
             # Setup delay ending task
             now_dt = datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc)
@@ -314,13 +355,15 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
                 
             task = asyncio.create_task(self._end_giveaway_persistent(db_id, delay))
             self.active_giveaways[msg.id] = task
+            return True
         except Exception as e:
             print("Error starting dashboard giveaway:", e)
+            return False
 
     async def _end_giveaway_persistent(self, db_id: str, delay: float):
         await asyncio.sleep(delay)
         try:
-            res = await asyncio.to_thread(db_client.supabase.table("giveaways").select("*").eq("id", db_id).execute)
+            res = await asyncio.to_thread(db_client.table("giveaways").select("*").eq("id", db_id).execute)
             if not res.data:
                 return
             data = res.data[0]
@@ -429,7 +472,7 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
                 # Mark as ended in DB instead of deleting row to allow rerolls
                 try:
                     embed_config["ended"] = True
-                    await asyncio.to_thread(db_client.supabase.table("giveaways").update({"embed_config": embed_config}).eq("id", db_id).execute)
+                    await asyncio.to_thread(db_client.table("giveaways").update({"embed_config": embed_config}).eq("id", db_id).execute)
                 except Exception as ex:
                     print(f"Error updating ended state for giveaway {db_id}: {ex}")
         except Exception as e:
@@ -481,7 +524,7 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
         }
         
         try:
-            await asyncio.to_thread(db_payload_insert := db_client.supabase.table("giveaways").insert(db_payload).execute)
+            await asyncio.to_thread(db_payload_insert := db_client.table("giveaways").insert(db_payload).execute)
             await ctx.send("Starting giveaway...", ephemeral=True)
             await self.start_dashboard_giveaway(db_id)
         except Exception as e:
@@ -495,7 +538,7 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
         except ValueError:
             return await ctx.send("Invalid message ID.")
             
-        res = await asyncio.to_thread(db_client.supabase.table("giveaways").select("id").eq("message_id", str(msg_id)).execute)
+        res = await asyncio.to_thread(db_client.table("giveaways").select("id").eq("message_id", str(msg_id)).execute)
         if res.data:
             db_id = res.data[0]["id"]
             task = self.active_giveaways.pop(msg_id, None)
@@ -514,7 +557,7 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
         except ValueError:
             return await ctx.send("Invalid message ID.")
             
-        res = await asyncio.to_thread(db_client.supabase.table("giveaways").select("*").eq("message_id", str(msg_id)).execute)
+        res = await asyncio.to_thread(db_client.table("giveaways").select("*").eq("message_id", str(msg_id)).execute)
         if not res.data:
             return await ctx.send("Could not find a giveaway with that message ID in the database.")
             

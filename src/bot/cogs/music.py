@@ -510,7 +510,7 @@ class MusicCog(commands.Cog, name="Music"):
                 return await ctx.send("You need to be in a voice channel.")
                 
         player = self.get_player(ctx.guild.id)
-        tracks = playlist.get("music_playlist_tracks", [])
+        tracks = playlist.get("k_music_playlist_tracks") or playlist.get("music_playlist_tracks") or []
         
         if not tracks:
             return await ctx.send("Playlist is empty.")

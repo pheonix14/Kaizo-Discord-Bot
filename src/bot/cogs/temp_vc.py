@@ -121,7 +121,7 @@ class TempVCCog(commands.Cog, name="Temp VC"):
                     new_vc = await member.guild.create_voice_channel(name=vc_name, category=category, user_limit=user_limit)
                     await member.move_to(new_vc)
                     await asyncio.to_thread(
-                        db_client.supabase.table("temp_voice_channels").insert({
+                        db_client.table("temp_voice_channels").insert({
                             "channel_id": str(new_vc.id),
                             "guild_id": str(member.guild.id),
                             "owner_id": str(member.id)
@@ -132,19 +132,19 @@ class TempVCCog(commands.Cog, name="Temp VC"):
 
         # Check if they left a temp VC and it's empty
         if before.channel:
-            vc_data = await asyncio.to_thread(db_client.supabase.table("temp_voice_channels").select("*").eq("channel_id", str(before.channel.id)).execute)
+            vc_data = await asyncio.to_thread(db_client.table("temp_voice_channels").select("*").eq("channel_id", str(before.channel.id)).execute)
             if vc_data.data:
                 if len(before.channel.members) == 0:
                     try:
                         await before.channel.delete()
-                        await asyncio.to_thread(db_client.supabase.table("temp_voice_channels").delete().eq("channel_id", str(before.channel.id)).execute)
+                        await asyncio.to_thread(db_client.table("temp_voice_channels").delete().eq("channel_id", str(before.channel.id)).execute)
                     except discord.Forbidden:
                         pass
 
     async def get_user_vc(self, member: discord.Member):
         if not member.voice or not member.voice.channel:
             return None
-        res = await asyncio.to_thread(db_client.supabase.table("temp_voice_channels").select("*").eq("channel_id", str(member.voice.channel.id)).execute)
+        res = await asyncio.to_thread(db_client.table("temp_voice_channels").select("*").eq("channel_id", str(member.voice.channel.id)).execute)
         if res.data and res.data[0]["owner_id"] == str(member.id):
             return member.voice.channel
         return None
@@ -268,7 +268,7 @@ class TempVCCog(commands.Cog, name="Temp VC"):
             return await ctx.send("You are not in a Temp VC.", ephemeral=True)
             
         vc = ctx.author.voice.channel
-        res = await asyncio.to_thread(db_client.supabase.table("temp_voice_channels").select("*").eq("channel_id", str(vc.id)).execute)
+        res = await asyncio.to_thread(db_client.table("temp_voice_channels").select("*").eq("channel_id", str(vc.id)).execute)
         if not res.data:
             return await ctx.send("This is not a Temp VC.", ephemeral=True)
             
@@ -278,7 +278,7 @@ class TempVCCog(commands.Cog, name="Temp VC"):
         if owner and owner in vc.members:
             return await ctx.send("The owner is still in the VC.", ephemeral=True)
             
-        await asyncio.to_thread(db_client.supabase.table("temp_voice_channels").update({"owner_id": str(ctx.author.id)}).eq("channel_id", str(vc.id)).execute)
+        await asyncio.to_thread(db_client.table("temp_voice_channels").update({"owner_id": str(ctx.author.id)}).eq("channel_id", str(vc.id)).execute)
         await ctx.send(embed=discord.Embed(description=f"{ctx.author.mention} is now the owner of this Temp VC.", color=discord.Color.gold()))
 
     # ── Admin Temp VC ────────────────────────────────────────────────────────
@@ -294,7 +294,7 @@ class TempVCCog(commands.Cog, name="Temp VC"):
             
     @tempvc_group.command(name="list", description="List all active Temp VCs.")
     async def tempvc_list(self, ctx: commands.Context):
-        res = await asyncio.to_thread(db_client.supabase.table("temp_voice_channels").select("*").eq("guild_id", str(ctx.guild.id)).execute)
+        res = await asyncio.to_thread(db_client.table("temp_voice_channels").select("*").eq("guild_id", str(ctx.guild.id)).execute)
         if not res.data:
             return await ctx.send("There are no active Temp VCs.")
             
@@ -309,12 +309,12 @@ class TempVCCog(commands.Cog, name="Temp VC"):
 
     @tempvc_group.command(name="forceclose", description="Force delete an active Temp VC.")
     async def tempvc_close(self, ctx: commands.Context, channel: discord.VoiceChannel):
-        res = await asyncio.to_thread(db_client.supabase.table("temp_voice_channels").select("*").eq("channel_id", str(channel.id)).execute)
+        res = await asyncio.to_thread(db_client.table("temp_voice_channels").select("*").eq("channel_id", str(channel.id)).execute)
         if not res.data:
             return await ctx.send("That is not a Temp VC.")
             
         await channel.delete()
-        await asyncio.to_thread(db_client.supabase.table("temp_voice_channels").delete().eq("channel_id", str(channel.id)).execute)
+        await asyncio.to_thread(db_client.table("temp_voice_channels").delete().eq("channel_id", str(channel.id)).execute)
         await ctx.send(embed=discord.Embed(description="[OK] Force closed Temp VC.", color=discord.Color.green()))
 
 async def setup(bot: commands.Bot):

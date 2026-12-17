@@ -27,7 +27,7 @@ app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="stat
 def get_invite_url(request: Request) -> str:
     client_id = config.DISCORD_APP_ID or "1507250208495505478"
     # Use a configurable redirect URI; fallback to request base URL + /callback
-    redirect_uri = os.getenv("DISCORD_REDIRECT_URI")
+    redirect_uri = config.DISCORD_REDIRECT_URI
     if not redirect_uri:
         base_url = str(request.base_url).rstrip('/')
         redirect_uri = f"{base_url}/callback"
@@ -179,24 +179,11 @@ async def do_logout(response: Response, session_token: Optional[str] = Cookie(No
 async def oauth_callback(request: Request, code: Optional[str] = None):
     """Handle Discord OAuth2 callback, exchange code for token, retrieve user info, and create a session."""
     if not code:
-        # Fallback: if no code, maybe legacy flow with guild_id param
-        guild_id = request.query_params.get("guild_id")
-        if not guild_id:
-            return RedirectResponse(url="/login?error=Missing+code+or+guild_id", status_code=303)
-        # Treat as admin login using guild_id only (legacy)
-        session_token = "".join(random.choice(string.ascii_letters + string.digits) for _ in range(32))
-        active_sessions[session_token] = {
-            "guild_id": str(guild_id),
-            "user_id": "admin",
-            "expires_at": time.time() + 3600
-        }
-        response = RedirectResponse(url="/dashboard", status_code=303)
-        response.set_cookie(key="session_token", value=session_token, httponly=True)
-        return response
+        return RedirectResponse(url="/login?error=Missing+OAuth+code", status_code=303)
     # Exchange code for access token
     client_id = config.DISCORD_APP_ID
-    client_secret = os.getenv("DISCORD_CLIENT_SECRET")
-    redirect_uri = os.getenv("DISCORD_REDIRECT_URI") or str(request.base_url).rstrip('/') + "/callback"
+    client_secret = config.DISCORD_CLIENT_SECRET
+    redirect_uri = config.DISCORD_REDIRECT_URI or str(request.base_url).rstrip('/') + "/callback"
     data = {
         "client_id": client_id,
         "client_secret": client_secret,

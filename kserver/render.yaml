@@ -1,0 +1,13 @@
+# Render Web Service Blueprint for `kserver/` Control Panel
+# Set Root Directory in Render to `kserver` (or deploy `kserver/` directly).
+services:
+  - type: web
+    name: kaizo-control-panel
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT
+    envVars:
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false

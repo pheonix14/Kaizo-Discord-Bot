@@ -1,41 +1,244 @@
+import logging
 import os
+import re
 from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
 from dotenv import load_dotenv
+from supabase import Client, create_client
 
-# Load .env file
-env_path = Path(__file__).parent.parent / '.env'
-load_dotenv(dotenv_path=env_path)
+from src.db.tables import table_name
 
-# Supabase Configurations
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY")
-SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
-SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY")
-SUPABASE_PUBLISHABLE_KEY = os.getenv("SUPABASE_PUBLISHABLE_KEY")
+logger = logging.getLogger("kaizo_bot.config")
 
-DISCORD_APP_ID = os.getenv("DISCORD_APP_ID")
-DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN")
-DISCORD_CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET")
+ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 
-# HOST_URL will be defined after HOST and PORT
-HOST = os.getenv("HOST", "127.0.0.1")
+_PLACEHOLDER_RE = re.compile(r"^(your_.+_here|<.+>|replace_me)$", re.IGNORECASE)
 
-# Web Configurations
-PORT = int(os.getenv("PORT", 8000))
-display_host = HOST
-if display_host == "0.0.0.0":
-    display_host = "127.0.0.1"
-HOST_URL = os.getenv("HOST_URL", f"http://{display_host}:{PORT}")
+MANAGED_KEYS = (
+    "DISCORD_APP_ID",
+    "DISCORD_BOT_TOKEN",
+    "DISCORD_CLIENT_SECRET",
+    "FLASK_SECRET_KEY",
+    "DEVELOPER_ID",
+    "HOST",
+    "PORT",
+    "HOST_URL",
+    "DISCORD_REDIRECT_URI",
+    "SELF_URL",
+    "AWAKE_URL",
+    "SUPABASE_STORAGE_BUCKET",
+)
 
-# Developer / admin user IDs (comma-separated Discord IDs)
-DEVELOPER_ID = str(os.getenv("DEVELOPER_ID", "")).strip()
+SECRET_KEYS = frozenset({
+    "DISCORD_BOT_TOKEN",
+    "DISCORD_CLIENT_SECRET",
+    "FLASK_SECRET_KEY",
+    "SUPABASE_SERVICE_ROLE_KEY",
+    "SUPABASE_SECRET_KEY",
+})
 
-# Local auth bypass mode control flag
-BYPASS_DISCORD = False
+_DEFAULTS: Dict[str, str] = {
+    "HOST": "127.0.0.1",
+    "PORT": "8000",
+    "SUPABASE_STORAGE_BUCKET": "k-uploads",
+}
 
-# Validation
-if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
-    raise ValueError("Missing Supabase configuration. Please check your .env file.")
+_supabase_client: Optional[Client] = None
+_supabase_creds: Optional[Tuple[str, str]] = None
+_resolved_values: Dict[str, Any] = {}
 
-if not DISCORD_BOT_TOKEN:
-    raise ValueError("Missing Discord bot token. Please check your .env file.")
+SUPABASE_URL: Optional[str] = None
+SUPABASE_ANON_KEY: Optional[str] = None
+SUPABASE_SERVICE_ROLE_KEY: Optional[str] = None
+SUPABASE_SECRET_KEY: Optional[str] = None
+SUPABASE_PUBLISHABLE_KEY: Optional[str] = None
+
+DISCORD_APP_ID: Optional[str] = None
+DISCORD_BOT_TOKEN: Optional[str] = None
+DISCORD_CLIENT_SECRET: Optional[str] = None
+FLASK_SECRET_KEY: Optional[str] = None
+DEVELOPER_ID: str = ""
+HOST: str = "127.0.0.1"
+PORT: int = 8000
+HOST_URL: str = "http://127.0.0.1:8000"
+DISCORD_REDIRECT_URI: Optional[str] = None
+SELF_URL: Optional[str] = None
+AWAKE_URL: Optional[str] = None
+SUPABASE_STORAGE_BUCKET: str = "k-uploads"
+BYPASS_DISCORD: bool = False
+
+
+def is_placeholder(value: Optional[str]) -> bool:
+    """Return True if value is empty or an example placeholder string."""
+    if value is None:
+        return True
+    stripped = str(value).strip()
+    if not stripped:
+        return True
+    return bool(_PLACEHOLDER_RE.match(stripped))
+
+
+def _clean_env(name: str) -> Optional[str]:
+    val = os.getenv(name)
+    if is_placeholder(val):
+        return None
+    return str(val).strip()
+
+
+def get_bootstrap_supabase_creds() -> Tuple[Optional[str], Optional[str]]:
+    """Return validated (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY_or_SECRET_KEY)."""
+    url = _clean_env("SUPABASE_URL")
+    key = _clean_env("SUPABASE_SERVICE_ROLE_KEY") or _clean_env("SUPABASE_SECRET_KEY")
+    return url, key
+
+
+def get_supabase_client(force_refresh: bool = False) -> Client:
+    """Return a cached Supabase client initialized from bootstrap credentials."""
+    global _supabase_client, _supabase_creds
+    url, key = get_bootstrap_supabase_creds()
+    if not url or not key:
+        raise ValueError(
+            "Missing Supabase bootstrap credentials. Set SUPABASE_URL and "
+            "SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_SECRET_KEY) in .env or host env."
+        )
+    if not url.startswith(("http://", "https://")):
+        raise ValueError(f"Invalid SUPABASE_URL scheme: must start with http:// or https://")
+
+    if force_refresh or _supabase_client is None or _supabase_creds != (url, key):
+        _supabase_client = create_client(url, key)
+        _supabase_creds = (url, key)
+    return _supabase_client
+
+
+def _fetch_k_config(client: Optional[Client] = None) -> Dict[str, str]:
+    """Fetch key-value rows from Supabase `k_config`. Returns {} if unavailable."""
+    try:
+        sb = client
+        if sb is None:
+            url, key = get_bootstrap_supabase_creds()
+            if not url or not key or not url.startswith(("http://", "https://")):
+                return {}
+            sb = get_supabase_client()
+        resp = sb.table(table_name("config")).select("key, value").execute()
+        rows = resp.data or []
+        result: Dict[str, str] = {}
+        for row in rows:
+            k = (row.get("key") or "").strip()
+            v = row.get("value")
+            if k and not is_placeholder(v):
+                result[k] = str(v).strip()
+        return result
+    except Exception as exc:
+        logger.warning(f"Could not load k_config from Supabase: {exc}")
+        return {}
+
+
+def _is_cloud_runtime() -> bool:
+    return bool(os.getenv("VERCEL") or os.getenv("RENDER"))
+
+
+def reload_config(client: Optional[Client] = None) -> Dict[str, Any]:
+    """Load `.env` bootstrap credentials and resolve managed keys (`env > k_config > default`)."""
+    global SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY
+    global SUPABASE_SECRET_KEY, SUPABASE_PUBLISHABLE_KEY
+    global DISCORD_APP_ID, DISCORD_BOT_TOKEN, DISCORD_CLIENT_SECRET
+    global FLASK_SECRET_KEY, DEVELOPER_ID, HOST, PORT, HOST_URL
+    global DISCORD_REDIRECT_URI, SELF_URL, AWAKE_URL, SUPABASE_STORAGE_BUCKET
+    global BYPASS_DISCORD, _resolved_values
+
+    load_dotenv(dotenv_path=ENV_PATH, override=False)
+
+    url, key = get_bootstrap_supabase_creds()
+    SUPABASE_URL = url
+    SUPABASE_SERVICE_ROLE_KEY = _clean_env("SUPABASE_SERVICE_ROLE_KEY") or key
+    SUPABASE_SECRET_KEY = _clean_env("SUPABASE_SECRET_KEY")
+    SUPABASE_ANON_KEY = _clean_env("SUPABASE_ANON_KEY")
+    SUPABASE_PUBLISHABLE_KEY = _clean_env("SUPABASE_PUBLISHABLE_KEY")
+
+    db_values = _fetch_k_config(client=client)
+
+    resolved: Dict[str, Any] = {}
+    for k in MANAGED_KEYS:
+        env_val = _clean_env(k)
+        if env_val is not None:
+            resolved[k] = env_val
+        elif k in db_values:
+            resolved[k] = db_values[k]
+        elif k in _DEFAULTS:
+            resolved[k] = _DEFAULTS[k]
+        else:
+            resolved[k] = None
+
+    HOST = str(resolved["HOST"] or "127.0.0.1")
+    try:
+        PORT = int(resolved["PORT"] or 8000)
+    except (TypeError, ValueError):
+        PORT = 8000
+    resolved["PORT"] = PORT
+
+    display_host = "127.0.0.1" if HOST == "0.0.0.0" else HOST
+    if not resolved.get("HOST_URL"):
+        resolved["HOST_URL"] = f"http://{display_host}:{PORT}"
+
+    DISCORD_APP_ID = resolved["DISCORD_APP_ID"]
+    DISCORD_BOT_TOKEN = resolved["DISCORD_BOT_TOKEN"]
+    DISCORD_CLIENT_SECRET = resolved["DISCORD_CLIENT_SECRET"]
+    FLASK_SECRET_KEY = resolved["FLASK_SECRET_KEY"]
+    DEVELOPER_ID = str(resolved["DEVELOPER_ID"] or "").strip()
+    HOST_URL = str(resolved["HOST_URL"])
+    DISCORD_REDIRECT_URI = resolved["DISCORD_REDIRECT_URI"]
+    SELF_URL = resolved["SELF_URL"]
+    AWAKE_URL = resolved["AWAKE_URL"]
+    SUPABASE_STORAGE_BUCKET = str(resolved["SUPABASE_STORAGE_BUCKET"] or "k-uploads")
+
+    # Security: never allow BYPASS_DISCORD from k_config or on Render/Vercel
+    if _is_cloud_runtime():
+        BYPASS_DISCORD = False
+    else:
+        raw_bypass = (_clean_env("BYPASS_DISCORD") or "").lower()
+        BYPASS_DISCORD = raw_bypass in ("1", "true", "yes")
+
+    resolved["BYPASS_DISCORD"] = BYPASS_DISCORD
+    resolved["SUPABASE_URL"] = SUPABASE_URL
+    resolved["SUPABASE_SERVICE_ROLE_KEY"] = SUPABASE_SERVICE_ROLE_KEY
+    _resolved_values = resolved
+    return dict(resolved)
+
+
+def get(key: str, default: Any = None) -> Any:
+    """Return resolved config value for `key`, falling back to `default`."""
+    if key in _resolved_values and _resolved_values[key] is not None:
+        return _resolved_values[key]
+    env_val = _clean_env(key)
+    if env_val is not None:
+        return env_val
+    return default
+
+
+def validate_config(mode: str = "bot") -> None:
+    """Validate required credentials for the requested runtime mode (`bot`, `web`, or `all`)."""
+    url, key = get_bootstrap_supabase_creds()
+    if not url or not key:
+        raise ValueError(
+            "Missing Supabase configuration. Set SUPABASE_URL and "
+            "SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_SECRET_KEY) in .env or environment."
+        )
+
+    missing = []
+    if mode in ("bot", "all") and not DISCORD_BOT_TOKEN:
+        missing.append("DISCORD_BOT_TOKEN")
+    if mode in ("web", "all"):
+        for req in ("FLASK_SECRET_KEY", "DISCORD_APP_ID", "DISCORD_CLIENT_SECRET"):
+            if not globals().get(req):
+                missing.append(req)
+
+    if missing:
+        keys_str = ", ".join(missing)
+        raise ValueError(
+            f"Missing required {mode} config key(s): {keys_str}. "
+            "Populate Supabase k_config via `python scripts/seed_k_config.py` or set them in environment."
+        )
+
+
+reload_config()
