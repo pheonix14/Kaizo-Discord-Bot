@@ -444,7 +444,7 @@ class RemoteTasksCog(commands.Cog, name="RemoteTasks"):
                 chan = guild.get_channel(int(cid))
                 if chan:
                     val = counter_fn()
-                    fmt = settings.get(fmt_key, default_fmt)
+                    fmt = settings.get(fmt_key) or default_fmt
                     new_name = fmt.replace("{count}", str(val)).replace("{value}", str(val))
                     if chan.name != new_name:
                         await chan.edit(name=new_name)
@@ -487,17 +487,26 @@ class RemoteTasksCog(commands.Cog, name="RemoteTasks"):
         )
 
     async def _handle_stats_interval(self, task_id: str, _guild: discord.Guild, payload: Dict[str, Any]) -> None:
-        interval = max(1, min(60, int(payload.get("interval", 10))))
+        raw_interval = int(payload.get("interval", 10))
         cog = self.bot.get_cog("Stats")
-        if cog and hasattr(cog.stats_loop, "change_interval"):
-            cog.stats_loop.change_interval(minutes=interval)
+        if raw_interval <= 0:
+            if cog and hasattr(cog, "stats_loop") and cog.stats_loop.is_running():
+                cog.stats_loop.cancel()
+            msg = "Disabled automatic stats refresh."
+        else:
+            interval = max(1, min(60, raw_interval))
+            if cog and hasattr(cog, "stats_loop") and hasattr(cog.stats_loop, "change_interval"):
+                cog.stats_loop.change_interval(minutes=interval)
+                if hasattr(cog.stats_loop, "is_running") and not cog.stats_loop.is_running():
+                    cog.stats_loop.start()
+            msg = f"Updated stats refresh interval to {interval}m."
         await asyncio.to_thread(
             self._update_task,
             task_id,
             status="completed",
             progress=1,
             total=1,
-            message=f"Updated stats refresh interval to {interval}m.",
+            message=msg,
         )
 
 

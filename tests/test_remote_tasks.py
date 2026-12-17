@@ -76,6 +76,7 @@ class TestRemoteTasksCog(unittest.IsolatedAsyncioTestCase):
         from src.bot.cogs.giveaways import GiveawaysCog
 
         bot = MagicMock()
+        bot.wait_until_ready = AsyncMock()
         cog = GiveawaysCog(bot)
         cog.start_dashboard_giveaway = AsyncMock()
 
@@ -87,6 +88,81 @@ class TestRemoteTasksCog(unittest.IsolatedAsyncioTestCase):
             await cog._poll_pending_giveaways()
 
         cog.start_dashboard_giveaway.assert_awaited_once_with("gw-1")
+
+    async def test_giveaways_transient_missing_guild_releases_pending_claim(self):
+        from src.bot.cogs.giveaways import GiveawaysCog
+
+        bot = MagicMock()
+        bot.get_guild.return_value = None
+        cog = GiveawaysCog(bot)
+
+        with patch("src.bot.cogs.giveaways.db_client") as mock_db:
+            mock_db.table.return_value.select.return_value.eq.return_value.execute.return_value = MagicMock(
+                data=[{"id": "gw-retry", "guild_id": "123", "channel_id": "456", "message_id": "pending", "embed_config": {}}]
+            )
+            await cog._poll_pending_giveaways()
+
+        # Because guild wasn't available yet, gw-retry must NOT stay permanently locked out
+        self.assertNotIn("gw-retry", cog._starting_pending)
+
+    async def test_giveaways_startup_load_marks_pending_claim_before_poller(self):
+        from src.bot.cogs.giveaways import GiveawaysCog
+
+        bot = MagicMock()
+        bot.wait_until_ready = AsyncMock()
+        cog = GiveawaysCog(bot)
+        cog.start_dashboard_giveaway = AsyncMock(return_value=True)
+
+        future_row = {
+            "id": "gw-race",
+            "message_id": "pending",
+            "end_time": "2099-01-01T00:00:00Z",
+            "embed_config": {"ended": False},
+        }
+        with patch("src.bot.cogs.giveaways.db_client") as mock_db:
+            mock_db.table.return_value.select.return_value.execute.return_value = MagicMock(data=[future_row])
+            await cog._load_active_giveaways()
+            mock_db.table.return_value.select.return_value.eq.return_value.execute.return_value = MagicMock(
+                data=[future_row]
+            )
+            await cog._poll_pending_giveaways()
+
+        self.assertIn("gw-race", cog._starting_pending)
+        # Allow any spawned startup task to run cleanly
+        import asyncio
+        await asyncio.sleep(0)
+        self.assertEqual(cog.start_dashboard_giveaway.await_count, 1)
+
+    async def test_stats_refresh_handles_none_format_and_interval_zero_cancels_loop(self):
+        from src.bot.cogs.remote_tasks import RemoteTasksCog
+
+        channel = MagicMock()
+        channel.name = "Old Name"
+        channel.edit = AsyncMock()
+        guild = MagicMock()
+        guild.member_count = 42
+        guild.members = []
+        guild.get_channel.return_value = channel
+
+        stats_cog = MagicMock()
+        stats_cog.stats_loop = MagicMock()
+        stats_cog.stats_loop.is_running.return_value = True
+
+        bot = MagicMock()
+        bot.get_cog.return_value = stats_cog
+        cog = RemoteTasksCog(bot, start_loops=False)
+
+        with patch("src.bot.cogs.remote_tasks.db_client") as mock_db:
+            mock_db.get_guild_settings.return_value = {
+                "counter_total_chan_id": "777",
+                "counter_total_fmt": None,
+            }
+            await cog._handle_stats_refresh("t-fmt", guild, {})
+            channel.edit.assert_awaited_once_with(name="Total: 42")
+
+            await cog._handle_stats_interval("t-int", guild, {"interval": 0})
+            stats_cog.stats_loop.cancel.assert_called_once()
+            stats_cog.stats_loop.change_interval.assert_not_called()
 
 
 if __name__ == "__main__":

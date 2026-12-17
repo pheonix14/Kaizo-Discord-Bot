@@ -230,11 +230,12 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
                 if not db_id or embed_cfg.get("ended") or db_id in self._starting_pending:
                     continue
                 self._starting_pending.add(db_id)
+                started = False
                 try:
-                    await self.start_dashboard_giveaway(db_id)
-                except Exception:
-                    self._starting_pending.discard(db_id)
-                    raise
+                    started = await self.start_dashboard_giveaway(db_id)
+                finally:
+                    if started is False:
+                        self._starting_pending.discard(db_id)
         except Exception as exc:
             print("Error polling pending giveaways:", exc)
 
@@ -270,7 +271,9 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
                     asyncio.create_task(self._end_giveaway_persistent(db_id, 0))
                 else:
                     if data["message_id"] == "pending":
-                        asyncio.create_task(self.start_dashboard_giveaway(db_id))
+                        if db_id not in self._starting_pending:
+                            self._starting_pending.add(db_id)
+                            asyncio.create_task(self._run_pending_giveaway(db_id))
                     else:
                         msg_id = int(data["message_id"])
                         task = asyncio.create_task(self._end_giveaway_persistent(db_id, delay))
@@ -278,21 +281,29 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
         except Exception as e:
             print("Error loading active giveaways on startup:", e)
 
-    async def start_dashboard_giveaway(self, db_id: str):
+    async def _run_pending_giveaway(self, db_id: str) -> None:
+        started = False
+        try:
+            started = await self.start_dashboard_giveaway(db_id)
+        finally:
+            if started is False:
+                self._starting_pending.discard(db_id)
+
+    async def start_dashboard_giveaway(self, db_id: str) -> bool:
         try:
             res = await asyncio.to_thread(db_client.table("giveaways").select("*").eq("id", db_id).execute)
             if not res.data:
-                return
+                return False
             data = res.data[0]
             
             guild_id = int(data["guild_id"])
             channel_id = int(data["channel_id"])
             guild = self.bot.get_guild(guild_id)
             if not guild:
-                return
+                return False
             channel = guild.get_channel(channel_id)
             if not channel:
-                return
+                return False
                 
             embed_config = data.get("embed_config") or {}
             if "participants" not in embed_config:
@@ -344,8 +355,10 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
                 
             task = asyncio.create_task(self._end_giveaway_persistent(db_id, delay))
             self.active_giveaways[msg.id] = task
+            return True
         except Exception as e:
             print("Error starting dashboard giveaway:", e)
+            return False
 
     async def _end_giveaway_persistent(self, db_id: str, delay: float):
         await asyncio.sleep(delay)

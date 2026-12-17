@@ -879,8 +879,10 @@ class EconomyCog(commands.Cog, name="Economy"):
             
         desc = ""
         for row in inv:
-            qty = row['quantity']
-            item = row['economy_shop']
+            qty = row.get('quantity', 1)
+            item = row.get('k_economy_shop') or row.get('economy_shop')
+            if not item:
+                continue
             emoji = item.get('emoji') or "[BOX]"
             desc += f"{emoji} **{item['name']}** — x{qty}\n"
             
@@ -987,7 +989,10 @@ class EconomyCog(commands.Cog, name="Economy"):
             return await ctx.send("This item cannot be equipped as a role.")
             
         inv = await asyncio.to_thread(db_client.get_inventory, str(ctx.guild.id), str(ctx.author.id))
-        owns_item = any(row["item_id"] == item["item_id"] for row in inv)
+        owns_item = any(
+            (row.get("item_id") or (row.get("k_economy_shop") or row.get("economy_shop") or {}).get("item_id")) == item["item_id"]
+            for row in inv
+        )
         
         if not owns_item:
             return await ctx.send("You don't own this item.")

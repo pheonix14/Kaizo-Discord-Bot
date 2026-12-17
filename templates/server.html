@@ -3517,7 +3517,9 @@
           body: JSON.stringify({ action: 'server_template_apply', template_id: templateId })
         });
         const data = await res.json().catch(() => ({}));
-        if (data.success) {
+        if (data.success && data.task_id) {
+          pollTaskProgress(data.task_id, 'template-results');
+        } else if (data.success) {
           resContainer.innerHTML = data.results || 'Template applied successfully!';
         } else {
           resContainer.innerHTML = 'Error: ' + (data.error || 'Failed to apply template.');
@@ -3574,6 +3576,23 @@
                 console.error("Polling error", e);
             }
         }, 1000);
+    }
+
+    async function waitForBotTask(taskId, maxAttempts = 90) {
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            const res = await fetch(`/api/guild/${guildId}/task-progress/${taskId}`);
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.success && data.task) {
+                if (data.task.status === 'completed') {
+                    return data.task;
+                }
+                if (data.task.status === 'error') {
+                    throw new Error(data.task.message || 'Remote bot task failed.');
+                }
+            }
+        }
+        throw new Error('Timed out waiting for bot task to finish.');
     }
 
     async function runServerFont() {
@@ -7557,6 +7576,12 @@
           populateModerationDropdowns(activeLayoutData.roles);
           const muteRoleSelect = document.getElementById('mod_mute_role');
           if (muteRoleSelect) muteRoleSelect.value = data.role.id;
+        } else if (res.ok && data.success && data.task_id) {
+          showToast(data.message || 'Creating mute role on bot...', 'info');
+          const doneTask = await waitForBotTask(data.task_id);
+          await fetchServerLayout();
+          await loadGuildSettings();
+          showToast(doneTask.message || 'Mute role created and configured in Discord!', 'success');
         } else {
           showToast(data.error || 'Failed to create mute role.', 'error');
         }
@@ -7915,8 +7940,13 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'stats_refresh_all' })
         });
-        const data = await res.json();
-        if (data.success) {
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success && data.task_id) {
+          showToast(data.message || "Refreshing stats on bot...", "info");
+          const doneTask = await waitForBotTask(data.task_id);
+          await fetchServerLayout();
+          showToast(doneTask.message || "Stats refreshed!", "success");
+        } else if (data.success) {
           showToast(data.message || "Stats refresh triggered!", "success");
           await fetchServerLayout();
         } else {

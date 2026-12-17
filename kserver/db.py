@@ -95,6 +95,20 @@ def get_guild_settings(guild_id: str) -> Dict[str, Any]:
     return {"guild_id": guild_id, "prefix": "k!, !", "economy_enabled": True}
 
 
+def upsert_guild_settings(guild_id: str, fields: Dict[str, Any]) -> Dict[str, Any]:
+    """Update a guild's `k_guild_settings` row or insert it if none exists yet."""
+    guild_id = str(guild_id)
+    existing = table("guild_settings").select("guild_id").eq("guild_id", guild_id).execute()
+    if existing.data:
+        resp = table("guild_settings").update(fields).eq("guild_id", guild_id).execute()
+    else:
+        resp = table("guild_settings").insert({"guild_id": guild_id, **fields}).execute()
+    clear_guild_cache(guild_id)
+    if resp.data:
+        return unpack_settings(dict(resp.data[0]))
+    return {}
+
+
 def get_protection_logs(guild_id: str, limit: int = 50) -> List[Dict[str, Any]]:
     try:
         resp = (

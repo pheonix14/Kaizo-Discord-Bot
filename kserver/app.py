@@ -6,16 +6,18 @@ in host environment variables. All other settings/secrets load from Supabase `k_
 """
 
 import datetime
+import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import sys
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
 import httpx
@@ -134,13 +136,7 @@ def _utc_iso() -> str:
 
 
 def load_telemetry() -> Dict[str, Any]:
-    if not os.getenv("VERCEL") and os.path.exists(TELEMETRY_FILE):
-        try:
-            with open(TELEMETRY_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as exc:
-            logger.error(f"Failed to read local telemetry file: {exc}")
-
+    """Load awake telemetry from Supabase first so Render/Vercel containers don't serve stale disk cache."""
     try:
         resp = db.table("awake_telemetry").select("*").execute()
         if resp.data:
@@ -162,6 +158,13 @@ def load_telemetry() -> Dict[str, Any]:
             return data
     except Exception as exc:
         logger.warning(f"Could not load telemetry from Supabase: {exc}")
+
+    if not os.getenv("VERCEL") and os.path.exists(TELEMETRY_FILE):
+        try:
+            with open(TELEMETRY_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as exc:
+            logger.error(f"Failed to read local telemetry file: {exc}")
     return {}
 
 
@@ -243,6 +246,10 @@ def get_redirect_uri() -> str:
     return f"{request.scheme}://{request.host}/callback"
 
 
+ALLOWED_COMMAND_CONFIG_FIELDS = {"enabled", "permission_level", "cooldown", "allowed_channels", "allowed_roles"}
+_ADMIN_GUILDS_CACHE: Dict[str, Tuple[float, set]] = {}
+
+
 def verify_session() -> bool:
     if config.BYPASS_DISCORD:
         return True
@@ -257,6 +264,68 @@ def verify_session() -> bool:
 
 def _session_data() -> Dict[str, Any]:
     return unsign_session(request.cookies.get("session")) or {}
+
+
+def _get_discord_token() -> Optional[str]:
+    if config.BYPASS_DISCORD:
+        return "bypass_token_mock_val"
+    raw = request.cookies.get("discord_token")
+    if not raw:
+        return None
+    token_data = unsign_session(raw)
+    if not isinstance(token_data, dict) or not token_data.get("token"):
+        return None
+    session_user = str(_session_data().get("user_id") or "")
+    token_user = str(token_data.get("user_id") or "")
+    if session_user and token_user and session_user != token_user:
+        return None
+    return str(token_data["token"])
+
+
+def authorize_guild(guild_id: str) -> bool:
+    """Verify signed session user has Manage Server (0x20) or Administrator (0x8) in `guild_id`."""
+    if config.BYPASS_DISCORD:
+        return True
+    if not verify_session():
+        return False
+    session_data = _session_data()
+    gid = str(guild_id)
+    admin_guilds = session_data.get("admin_guilds")
+    if isinstance(admin_guilds, list):
+        if gid in {str(g) for g in admin_guilds}:
+            return True
+        if not session_data.get("admin_guilds_truncated"):
+            return False
+
+    token = _get_discord_token()
+    if not token:
+        return False
+    cache_key = f"{session_data.get('user_id', '')}:{hashlib.sha256(token.encode()).hexdigest()[:16]}"
+    cached = _ADMIN_GUILDS_CACHE.get(cache_key)
+    if cached and time.monotonic() < cached[0]:
+        return gid in cached[1]
+    try:
+        guilds = get_user_guilds(token)
+    except Exception as exc:
+        logger.warning(f"Failed verifying guild permissions for {gid}: {exc}")
+        return False
+    allowed = {
+        str(g["id"])
+        for g in guilds
+        if (int(g.get("permissions", 0)) & 0x20) == 0x20 or (int(g.get("permissions", 0)) & 0x8) == 0x8
+    }
+    _ADMIN_GUILDS_CACHE[cache_key] = (time.monotonic() + 60.0, allowed)
+    return gid in allowed
+
+
+def _require_guild_access(guild_id: str, include_success: bool = False):
+    if not verify_session():
+        payload = {"success": False, "error": "unauthorized"} if include_success else {"error": "unauthorized"}
+        return jsonify(payload), 401
+    if not authorize_guild(guild_id):
+        payload = {"success": False, "error": "forbidden"} if include_success else {"error": "forbidden"}
+        return jsonify(payload), 403
+    return None
 
 
 def get_user_info(token: Optional[str]) -> Dict[str, Any]:
@@ -292,6 +361,8 @@ def get_user_guilds(token: Optional[str]) -> List[Dict[str, Any]]:
 def get_session_guild_context():
     session_data = _session_data()
     guild_id = session_data.get("guild_id")
+    if guild_id and not authorize_guild(str(guild_id)):
+        return None, None
     guild_name = None
     if guild_id:
         guild = discord_rest.get_guild(str(guild_id))
@@ -379,7 +450,7 @@ _STATIC_PREFIX_COMMANDS = [
 def index():
     user = None
     if verify_session():
-        token = request.cookies.get("discord_token")
+        token = _get_discord_token()
         if token:
             try:
                 user = get_user_info(token)
@@ -392,8 +463,16 @@ def index():
 def login():
     if config.BYPASS_DISCORD:
         resp = make_response(redirect("/dashboard?login=success"))
-        _set_cookie_flags(resp, "session", sign_session({"expires": time.time() + SESSION_MAX_AGE}))
-        _set_cookie_flags(resp, "discord_token", "bypass_token_mock_val")
+        _set_cookie_flags(
+            resp,
+            "session",
+            sign_session({"expires": time.time() + SESSION_MAX_AGE, "user_id": "123456789012345678"}),
+        )
+        _set_cookie_flags(
+            resp,
+            "discord_token",
+            sign_session({"token": "bypass_token_mock_val", "user_id": "123456789012345678"}),
+        )
         return resp
 
     if not config.DISCORD_APP_ID or not config.DISCORD_CLIENT_SECRET or not _get_serializer():
@@ -408,7 +487,7 @@ def login():
         "state": state,
     }
     resp = make_response(redirect(f"https://discord.com/api/oauth2/authorize?{urlencode(params)}"))
-    _set_cookie_flags(resp, "oauth_state", json.dumps({"state": state, "expires": time.time() + 600}))
+    _set_cookie_flags(resp, "oauth_state", sign_session({"state": state, "expires": time.time() + 600}))
     return resp
 
 
@@ -418,14 +497,18 @@ def callback():
     if error:
         return f"OAuth error: {error}", 400
     code = request.args.get("code")
+    if not code:
+        return "Missing OAuth code", 400
     state = request.args.get("state")
     stored = request.cookies.get("oauth_state")
     if not stored:
         return "Missing OAuth state cookie", 400
-    try:
-        payload = json.loads(stored)
-    except Exception:
-        return "Invalid state cookie", 400
+    payload = unsign_session(stored)
+    if not payload:
+        return "Invalid or tampered state cookie", 400
+    expires = payload.get("expires")
+    if not expires or time.time() > float(expires):
+        return "OAuth state expired", 400
     if payload.get("state") != state:
         return "State mismatch", 400
 
@@ -448,9 +531,38 @@ def callback():
         return f"Discord API Error: {token_resp.text}", 400
 
     access_token = token_resp.json()["access_token"]
+    user_id = ""
+    admin_guilds: Optional[List[str]] = None
+    admin_guilds_truncated = False
+    try:
+        user = get_user_info(access_token)
+        user_id = str(user.get("id") or "")
+        guilds = get_user_guilds(access_token)
+        all_admin = [
+            str(g["id"])
+            for g in guilds
+            if (int(g.get("permissions", 0)) & 0x20) == 0x20 or (int(g.get("permissions", 0)) & 0x8) == 0x8
+        ]
+        if len(all_admin) > 150:
+            admin_guilds = all_admin[:150]
+            admin_guilds_truncated = True
+        else:
+            admin_guilds = all_admin
+    except Exception as exc:
+        logger.warning(f"Failed fetching user/guilds during OAuth callback: {exc}")
+
+    session_payload: Dict[str, Any] = {
+        "expires": time.time() + SESSION_MAX_AGE,
+        "user_id": user_id,
+    }
+    if admin_guilds is not None:
+        session_payload["admin_guilds"] = admin_guilds
+        if admin_guilds_truncated:
+            session_payload["admin_guilds_truncated"] = True
+
     resp = make_response(redirect("/dashboard?login=success"))
-    _set_cookie_flags(resp, "session", sign_session({"expires": time.time() + SESSION_MAX_AGE}))
-    _set_cookie_flags(resp, "discord_token", access_token)
+    _set_cookie_flags(resp, "session", sign_session(session_payload))
+    _set_cookie_flags(resp, "discord_token", sign_session({"token": access_token, "user_id": user_id}))
     return resp
 
 
@@ -466,7 +578,7 @@ def logout():
 def dashboard():
     if not verify_session():
         return redirect("/login")
-    token = request.cookies.get("discord_token")
+    token = _get_discord_token()
     try:
         user = get_user_info(token)
         guilds = get_user_guilds(token)
@@ -482,7 +594,7 @@ def dashboard():
         logger.error(f"Failed to fetch dashboard guilds: {exc}")
         return redirect("/login")
 
-    session_data = _session_data()
+    session_data = dict(_session_data())
     if "guild_id" in session_data:
         del session_data["guild_id"]
         resp = make_response(render_template("dashboard.html", user=user))
@@ -495,15 +607,17 @@ def dashboard():
 def server_dashboard(guild_id):
     if not verify_session():
         return redirect("/login")
-    token = request.cookies.get("discord_token")
+    if not authorize_guild(guild_id):
+        return "Forbidden: missing guild permissions", 403
+    token = _get_discord_token()
     try:
         user = get_user_info(token)
     except Exception as exc:
         logger.error(f"Failed to fetch user for server dashboard: {exc}")
         return redirect("/login")
 
-    session_data = _session_data() or {"expires": time.time() + SESSION_MAX_AGE}
-    session_data["guild_id"] = guild_id
+    session_data = dict(_session_data() or {"expires": time.time() + SESSION_MAX_AGE})
+    session_data["guild_id"] = str(guild_id)
     is_dev = config.is_developer(user.get("id"))
     resp = make_response(render_template("server.html", user=user, guild_id=guild_id, is_developer=is_dev))
     _set_cookie_flags(resp, "session", sign_session(session_data))
@@ -514,7 +628,7 @@ def server_dashboard(guild_id):
 def logs():
     if not verify_session():
         return redirect("/login")
-    token = request.cookies.get("discord_token")
+    token = _get_discord_token()
     try:
         user = get_user_info(token)
     except Exception:
@@ -533,7 +647,7 @@ def logs():
 def help_page():
     if not verify_session():
         return redirect("/login")
-    token = request.cookies.get("discord_token")
+    token = _get_discord_token()
     try:
         user = get_user_info(token)
     except Exception:
@@ -567,7 +681,7 @@ def help_page():
 def api_me():
     if not verify_session():
         return jsonify({"error": "unauthorized"}), 401
-    token = request.cookies.get("discord_token")
+    token = _get_discord_token()
     try:
         return jsonify(get_user_info(token))
     except Exception as exc:
@@ -576,8 +690,9 @@ def api_me():
 
 @app.route("/api/guild/<guild_id>/logs")
 def api_guild_logs_id(guild_id):
-    if not verify_session():
-        return jsonify({"error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id)
+    if err:
+        return err
     try:
         resp = (
             db.table("protection_logs")
@@ -596,7 +711,7 @@ def api_guild_logs_id(guild_id):
 def api_me_guilds():
     if not verify_session():
         return jsonify({"error": "unauthorized"}), 401
-    token = request.cookies.get("discord_token")
+    token = _get_discord_token()
     try:
         guilds = get_user_guilds(token)
         bot_guilds = discord_rest.get_bot_guild_ids()
@@ -615,35 +730,40 @@ def api_me_guilds():
 
 @app.route("/api/guild/<guild_id>")
 def api_guild(guild_id):
-    if not verify_session():
-        return jsonify({"error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id)
+    if err:
+        return err
     resp = db.table("guild_configs").select("*").eq("guild_id", guild_id).execute()
     return jsonify(resp.data[0] if resp.data else {})
 
 
 @app.route("/api/guild/<guild_id>/commands")
 def api_guild_commands(guild_id):
-    if not verify_session():
-        return jsonify({"error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id)
+    if err:
+        return err
     resp = db.table("command_configs").select("*").eq("guild_id", guild_id).execute()
     return jsonify(resp.data or [])
 
 
 @app.route("/api/guild/<guild_id>/command/<command_name>", methods=["PATCH"])
 def api_guild_command_patch(guild_id, command_name):
-    if not verify_session():
-        return jsonify({"error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id)
+    if err:
+        return err
     payload = request.get_json()
-    if not payload:
+    if not isinstance(payload, dict) or not payload:
         return jsonify({"error": "Missing JSON"}), 400
+    filtered = {k: v for k, v in payload.items() if k in ALLOWED_COMMAND_CONFIG_FIELDS}
+    if not filtered:
+        return jsonify({"error": "No valid command config fields provided"}), 400
     try:
         resp = db.table("command_configs").select("*").eq("guild_id", guild_id).eq("command_name", command_name).execute()
         if resp.data:
-            res = db.table("command_configs").update(payload).eq("guild_id", guild_id).eq("command_name", command_name).execute()
+            res = db.table("command_configs").update(filtered).eq("guild_id", guild_id).eq("command_name", command_name).execute()
         else:
-            payload["guild_id"] = guild_id
-            payload["command_name"] = command_name
-            res = db.table("command_configs").insert(payload).execute()
+            insert_row = {**filtered, "guild_id": guild_id, "command_name": command_name}
+            res = db.table("command_configs").insert(insert_row).execute()
         db.clear_guild_cache(guild_id)
         return jsonify(res.data or []), 200
     except Exception as exc:
@@ -665,8 +785,9 @@ def _read_warn_thresholds(guild_id: str) -> Dict[str, Any]:
 
 @app.route("/api/guild/<guild_id>/settings", methods=["GET", "PATCH"])
 def api_guild_settings(guild_id):
-    if not verify_session():
-        return jsonify({"error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id)
+    if err:
+        return err
 
     if request.method == "GET":
         resp = db.table("guild_settings").select("*").eq("guild_id", guild_id).execute()
@@ -703,7 +824,7 @@ def api_guild_settings(guild_id):
     is_eco_change = category in ["economy_general", "economy_shop_add"] or any(k in payload for k in eco_keys) or any(k.startswith("shop_") for k in payload)
     if is_eco_change:
         try:
-            user_id = get_user_info(request.cookies.get("discord_token")).get("id")
+            user_id = get_user_info(_get_discord_token()).get("id")
         except Exception:
             user_id = None
         if not config.is_developer(user_id):
@@ -843,17 +964,19 @@ def api_guild_settings(guild_id):
 
 @app.route("/api/guild/<guild_id>/shop_items", methods=["GET"])
 def api_guild_shop_items(guild_id):
-    if not verify_session():
-        return jsonify({"error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id)
+    if err:
+        return err
     return jsonify(db.get_shop_items(guild_id))
 
 
 @app.route("/api/guild/<guild_id>/shop_items/<path:item_name>", methods=["DELETE"])
 def api_guild_delete_shop_item(guild_id, item_name):
-    if not verify_session():
-        return jsonify({"success": False, "error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id, include_success=True)
+    if err:
+        return err
     try:
-        user_id = get_user_info(request.cookies.get("discord_token")).get("id")
+        user_id = get_user_info(_get_discord_token()).get("id")
     except Exception:
         user_id = None
     if not config.is_developer(user_id):
@@ -865,7 +988,7 @@ def api_guild_delete_shop_item(guild_id, item_name):
 
 def _send_welcome_or_goodbye_test(guild_id: str, is_join: bool):
     try:
-        user_info = get_user_info(request.cookies.get("discord_token"))
+        user_info = get_user_info(_get_discord_token())
     except Exception as exc:
         return jsonify({"success": False, "error": f"Failed to authenticate user: {exc}"}), 400
 
@@ -890,22 +1013,25 @@ def _send_welcome_or_goodbye_test(guild_id: str, is_join: bool):
 
 @app.route("/api/guild/<guild_id>/welcome/test", methods=["POST"])
 def api_guild_welcome_test(guild_id):
-    if not verify_session():
-        return jsonify({"success": False, "error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id, include_success=True)
+    if err:
+        return err
     return _send_welcome_or_goodbye_test(guild_id, is_join=True)
 
 
 @app.route("/api/guild/<guild_id>/goodbye/test", methods=["POST"])
 def api_guild_goodbye_test(guild_id):
-    if not verify_session():
-        return jsonify({"success": False, "error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id, include_success=True)
+    if err:
+        return err
     return _send_welcome_or_goodbye_test(guild_id, is_join=False)
 
 
 @app.route("/api/guild/<guild_id>/reaction_roles", methods=["PATCH"])
 def api_guild_reaction_roles(guild_id):
-    if not verify_session():
-        return jsonify({"success": False, "error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id, include_success=True)
+    if err:
+        return err
     payload = request.get_json() or {}
     db_payload = {
         "guild_id": guild_id,
@@ -963,10 +1089,29 @@ def api_upload_image():
     return jsonify({"success": True, "url": f"/static/uploads/{filename}"}), 200
 
 
+def _parse_button_emoji(raw: Any) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    if isinstance(raw, dict):
+        return raw
+    text = str(raw).strip()
+    if not text:
+        return None
+    custom_match = re.match(r"^<(a?):([^:]+):(\d+)>$", text)
+    if custom_match:
+        return {
+            "name": custom_match.group(2),
+            "id": custom_match.group(3),
+            "animated": bool(custom_match.group(1)),
+        }
+    return {"name": text}
+
+
 @app.route("/api/guild/<guild_id>/send-embed-roles", methods=["POST"])
 def api_guild_send_embed_roles(guild_id):
-    if not verify_session():
-        return jsonify({"success": False, "error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id, include_success=True)
+    if err:
+        return err
 
     payload = request.get_json() or {}
     channel_id = payload.get("channel_id")
@@ -1015,6 +1160,9 @@ def api_guild_send_embed_roles(guild_id):
             comp: Dict[str, Any] = {"type": 2, "style": s_code}
             if btn.get("label"):
                 comp["label"] = btn["label"]
+            emoji_obj = _parse_button_emoji(btn.get("emoji"))
+            if emoji_obj:
+                comp["emoji"] = emoji_obj
             if s_code == 5:
                 comp["url"] = btn.get("url") or "https://discord.com"
             else:
@@ -1044,8 +1192,9 @@ def api_guild_send_embed_roles(guild_id):
 
 @app.route("/api/guild/<guild_id>/tempvcs", methods=["GET"])
 def api_guild_tempvcs(guild_id):
-    if not verify_session():
-        return jsonify({"success": False, "error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id, include_success=True)
+    if err:
+        return err
     try:
         res = db.table("temp_voice_channels").select("*").eq("guild_id", guild_id).execute()
         return jsonify({"success": True, "data": res.data or []}), 200
@@ -1064,8 +1213,9 @@ def api_font_preview():
 
 @app.route("/api/guild/<guild_id>/task-progress/<task_id>", methods=["GET"])
 def api_task_progress(guild_id, task_id):
-    if not verify_session():
-        return jsonify({"success": False, "error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id, include_success=True)
+    if err:
+        return err
     try:
         task = db.get_bot_task(guild_id, task_id)
     except Exception as exc:
@@ -1077,8 +1227,9 @@ def api_task_progress(guild_id, task_id):
 
 @app.route("/api/guild/<guild_id>/server-action", methods=["POST"])
 def api_guild_server_action(guild_id):
-    if not verify_session():
-        return jsonify({"success": False, "error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id, include_success=True)
+    if err:
+        return err
     payload = request.get_json() or {}
     action = payload.get("action")
 
@@ -1190,8 +1341,7 @@ def api_guild_server_action(guild_id):
                 overwrites = [{"id": str(guild_id), "type": 0, "allow": "0", "deny": str(0x400)}]
                 created = discord_rest.create_channel(guild_id, "mod-logs", channel_type=0, permission_overwrites=overwrites)
                 ch_id, ch_name = str(created["id"]), created["name"]
-            db.table("guild_settings").update({"mod_log_channel": ch_id}).eq("guild_id", guild_id).execute()
-            db.clear_guild_cache(guild_id)
+            db.upsert_guild_settings(guild_id, {"mod_log_channel": ch_id})
             return jsonify({"success": True, "channel": {"id": ch_id, "name": ch_name}}), 200
         except Exception as exc:
             return jsonify({"success": False, "error": str(exc)}), 500
@@ -1209,8 +1359,7 @@ def api_guild_server_action(guild_id):
                 cat_id, cat_name = str(created_cat["id"]), created_cat["name"]
             overwrites = [{"id": str(guild_id), "type": 0, "allow": "0", "deny": str(0x100000)}] if is_private else None
             vc = discord_rest.create_channel(guild_id, lobby_name, channel_type=2, parent_id=cat_id, permission_overwrites=overwrites)
-            db.table("guild_settings").update({"temp_vc_lobby": str(vc["id"]), "temp_vc_category": cat_id}).eq("guild_id", guild_id).execute()
-            db.clear_guild_cache(guild_id)
+            db.upsert_guild_settings(guild_id, {"temp_vc_lobby": str(vc["id"]), "temp_vc_category": cat_id})
             return jsonify({"success": True, "channel": {"id": str(vc["id"]), "name": vc["name"], "category_id": cat_id, "category_name": cat_name}}), 200
         except Exception as exc:
             return jsonify({"success": False, "error": str(exc)}), 500
@@ -1246,8 +1395,7 @@ def api_guild_server_action(guild_id):
             else:
                 discord_rest.edit_channel_name(str(voice_channel_id), ch_name)
                 ch_id, ch_final_name = str(voice_channel_id), ch_name
-            db.table("guild_settings").update({f"counter_{stat_type}_chan_id": ch_id, f"counter_{stat_type}_fmt": stat_format}).eq("guild_id", guild_id).execute()
-            db.clear_guild_cache(guild_id)
+            db.upsert_guild_settings(guild_id, {f"counter_{stat_type}_chan_id": ch_id, f"counter_{stat_type}_fmt": stat_format})
             return jsonify({"success": True, "channel": {"success": True, "channel_id": ch_id, "name": ch_final_name}}), 200
         except Exception as exc:
             return jsonify({"success": False, "error": str(exc)}), 500
@@ -1257,8 +1405,7 @@ def api_guild_server_action(guild_id):
         if stat_type not in ("total", "online", "offline", "invc"):
             return jsonify({"success": False, "error": "Invalid stat type"}), 400
         try:
-            db.table("guild_settings").update({f"counter_{stat_type}_chan_id": None, f"counter_{stat_type}_fmt": None}).eq("guild_id", guild_id).execute()
-            db.clear_guild_cache(guild_id)
+            db.upsert_guild_settings(guild_id, {f"counter_{stat_type}_chan_id": None, f"counter_{stat_type}_fmt": None})
             return jsonify({"success": True, "message": f"Successfully removed {stat_type} configuration."}), 200
         except Exception as exc:
             return jsonify({"success": False, "error": str(exc)}), 500
@@ -1277,8 +1424,9 @@ def api_guild_server_action(guild_id):
 
 @app.route("/api/guild/<guild_id>/custom_commands", methods=["PATCH", "GET"])
 def api_guild_custom_commands(guild_id):
-    if not verify_session():
-        return jsonify({"success": False, "error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id, include_success=True)
+    if err:
+        return err
     if request.method == "GET":
         try:
             resp = db.table("custom_commands").select("*").eq("guild_id", guild_id).order("trigger_word").execute()
@@ -1312,8 +1460,9 @@ def api_guild_custom_commands(guild_id):
 
 @app.route("/api/guild/<guild_id>/custom_commands/<path:trigger_word>", methods=["DELETE"])
 def api_guild_delete_custom_command(guild_id, trigger_word):
-    if not verify_session():
-        return jsonify({"success": False, "error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id, include_success=True)
+    if err:
+        return err
     try:
         db.table("custom_commands").delete().eq("guild_id", guild_id).eq("trigger_word", trigger_word.strip().lower()).execute()
         db.clear_guild_cache(guild_id)
@@ -1324,12 +1473,13 @@ def api_guild_delete_custom_command(guild_id, trigger_word):
 
 @app.route("/api/guild/<guild_id>/giveaways", methods=["PATCH"])
 def api_guild_giveaways(guild_id):
-    if not verify_session():
-        return jsonify({"success": False, "error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id, include_success=True)
+    if err:
+        return err
     payload = request.get_json() or {}
     user_id = "unknown"
     try:
-        user_id = get_user_info(request.cookies.get("discord_token")).get("id", "unknown")
+        user_id = get_user_info(_get_discord_token()).get("id", "unknown")
     except Exception:
         pass
 
@@ -1389,8 +1539,9 @@ def api_guild_giveaways(guild_id):
 
 @app.route("/api/guild/<guild_id>/channels")
 def api_guild_channels(guild_id):
-    if not verify_session():
-        return jsonify({"error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id)
+    if err:
+        return err
     try:
         return jsonify(discord_rest.get_guild_channels(guild_id))
     except Exception as exc:
@@ -1407,8 +1558,9 @@ def api_guild_channels(guild_id):
 
 @app.route("/api/guild/<guild_id>/roles")
 def api_guild_roles(guild_id):
-    if not verify_session():
-        return jsonify({"error": "unauthorized"}), 401
+    err = _require_guild_access(guild_id)
+    if err:
+        return err
     try:
         return jsonify(discord_rest.get_guild_roles(guild_id))
     except Exception as exc:
@@ -1425,6 +1577,9 @@ def api_guild_roles(guild_id):
 def api_guild_logs():
     if not verify_session():
         return jsonify({"error": "unauthorized"}), 401
+    session_gid = _session_data().get("guild_id")
+    if session_gid and not authorize_guild(str(session_gid)):
+        return jsonify({"error": "forbidden"}), 403
     guild_id, _ = get_session_guild_context()
     if not guild_id:
         return jsonify({"logs": []})

@@ -1,9 +1,12 @@
+import json
 import logging
-from typing import Dict, List, Any, Optional
+import time
+from typing import Dict, List, Any, Optional, Tuple
 from src import config
 from src.db.tables import table_name
 
 logger = logging.getLogger("kaizo_bot.db")
+CACHE_TTL_SECONDS = 30.0
 
 
 class _LazySupabaseProxy:
@@ -19,11 +22,49 @@ supabase: Any = _LazySupabaseProxy()
 def table(logical_name: str):
     """Return a Supabase query builder for a `k_`-prefixed table."""
     return config.get_supabase_client().table(table_name(logical_name))
-# In-memory Caching variables
-_settings_cache: Dict[str, Dict[str, Any]] = {}
-_whitelist_cache: Dict[str, List[str]] = {}
-_command_configs_cache: Dict[str, List[Dict[str, Any]]] = {}
-_custom_commands_cache: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+
+# In-memory Caching variables storing (expires_at_monotonic, value)
+_settings_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_whitelist_cache: Dict[str, Tuple[float, List[str]]] = {}
+_command_configs_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+_custom_commands_cache: Dict[str, Tuple[float, Dict[str, Dict[str, Any]]]] = {}
+
+
+def _cache_get(cache: Dict[str, Tuple[float, Any]], key: str) -> Any:
+    entry = cache.get(key)
+    if entry is None:
+        return None
+    expires_at, value = entry
+    if time.monotonic() >= expires_at:
+        cache.pop(key, None)
+        return None
+    return value
+
+
+def _cache_set(cache: Dict[str, Tuple[float, Any]], key: str, value: Any) -> None:
+    cache[key] = (time.monotonic() + CACHE_TTL_SECONDS, value)
+
+
+def _unpack_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Flatten JSONB `warn_thresholds` subsections (`economy`, `tempvc`, `music`) onto settings."""
+    if not settings:
+        return settings
+    warn_th = settings.get("warn_thresholds") or {}
+    if isinstance(warn_th, str):
+        try:
+            warn_th = json.loads(warn_th)
+        except Exception:
+            warn_th = {}
+    if isinstance(warn_th, dict):
+        for section in ("economy", "tempvc", "music"):
+            sub = warn_th.get(section)
+            if isinstance(sub, dict):
+                for k, v in sub.items():
+                    settings[k] = v
+    settings["economy_enabled"] = True
+    return settings
+
 
 def clear_guild_cache(guild_id: str):
     """Clear all cache entries for a specific guild ID."""
@@ -36,8 +77,9 @@ def clear_guild_cache(guild_id: str):
 def get_custom_commands(guild_id: str) -> Dict[str, Dict[str, Any]]:
     """Fetch custom commands dictionary mapping trigger -> details for a guild."""
     guild_id = str(guild_id)
-    if guild_id in _custom_commands_cache:
-        return _custom_commands_cache[guild_id]
+    cached = _cache_get(_custom_commands_cache, guild_id)
+    if cached is not None:
+        return cached
         
     try:
         response = table("custom_commands").select("trigger_word,response_text,permission_level,image_url,gif_url").eq("guild_id", guild_id).execute()
@@ -50,7 +92,7 @@ def get_custom_commands(guild_id: str) -> Dict[str, Dict[str, Any]]:
                     "image_url": row.get("image_url"),
                     "gif_url": row.get("gif_url")
                 }
-        _custom_commands_cache[guild_id] = res
+        _cache_set(_custom_commands_cache, guild_id, res)
         return res
     except Exception as e:
         logger.error(f"Error fetching custom commands for guild {guild_id}: {e}")
@@ -62,34 +104,9 @@ def get_guild_settings(guild_id: str, guild_name: Optional[str] = None) -> Dict[
     If they do not exist, create default settings and return them.
     """
     guild_id = str(guild_id)
-    if guild_id in _settings_cache:
-        return _settings_cache[guild_id]
-        
-    def unpack_settings(settings):
-        if not settings:
-            return settings
-        import json
-        warn_th = settings.get("warn_thresholds") or {}
-        if isinstance(warn_th, str):
-            try:
-                warn_th = json.loads(warn_th)
-            except:
-                warn_th = {}
-        if isinstance(warn_th, dict):
-            # Unpack economy
-            if "economy" in warn_th:
-                eco = warn_th["economy"]
-                if isinstance(eco, dict):
-                    for k, v in eco.items():
-                        settings[k] = v
-            # Unpack tempvc
-            if "tempvc" in warn_th:
-                tvc = warn_th["tempvc"]
-                if isinstance(tvc, dict):
-                    for k, v in tvc.items():
-                        settings[k] = v
-        settings["economy_enabled"] = True  # Compulsory
-        return settings
+    cached = _cache_get(_settings_cache, guild_id)
+    if cached is not None:
+        return cached
 
     try:
         response = table("guild_settings").select("*").eq("guild_id", guild_id).execute()
@@ -97,8 +114,8 @@ def get_guild_settings(guild_id: str, guild_name: Optional[str] = None) -> Dict[
             # If guild name is updated, refresh it
             if guild_name and response.data[0].get("guild_name") != guild_name:
                 update_guild_settings(guild_id, {"guild_name": guild_name})
-            settings = unpack_settings(response.data[0])
-            _settings_cache[guild_id] = settings
+            settings = _unpack_settings(response.data[0])
+            _cache_set(_settings_cache, guild_id, settings)
             return settings
         
         # Create default settings
@@ -119,11 +136,11 @@ def get_guild_settings(guild_id: str, guild_name: Optional[str] = None) -> Dict[
         }
         insert_response = table("guild_settings").insert(default_settings).execute()
         if insert_response.data:
-            settings = unpack_settings(insert_response.data[0])
-            _settings_cache[guild_id] = settings
+            settings = _unpack_settings(insert_response.data[0])
+            _cache_set(_settings_cache, guild_id, settings)
             return settings
-        settings = unpack_settings(default_settings)
-        _settings_cache[guild_id] = settings
+        settings = _unpack_settings(default_settings)
+        _cache_set(_settings_cache, guild_id, settings)
         return settings
     except Exception as e:
         logger.error(f"Error fetching guild settings for {guild_id}: {e}")
@@ -146,14 +163,18 @@ def get_guild_settings(guild_id: str, guild_name: Optional[str] = None) -> Dict[
 
 def update_guild_settings(guild_id: str, settings: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Update configuration settings for a given guild.
+    Update configuration settings for a given guild, inserting a row if missing.
     """
     guild_id = str(guild_id)
     try:
         response = table("guild_settings").update(settings).eq("guild_id", guild_id).execute()
+        if not response.data:
+            insert_payload = {"guild_id": guild_id, **settings}
+            response = table("guild_settings").insert(insert_payload).execute()
         if response.data:
-            _settings_cache[guild_id] = response.data[0]
-            return response.data[0]
+            unpacked = _unpack_settings(dict(response.data[0]))
+            _cache_set(_settings_cache, guild_id, unpacked)
+            return unpacked
         return {}
     except Exception as e:
         logger.error(f"Error updating guild settings for {guild_id}: {e}")
@@ -164,13 +185,14 @@ def get_guild_whitelist(guild_id: str) -> List[str]:
     Get a list of user IDs that are whitelisted in a guild.
     """
     guild_id = str(guild_id)
-    if guild_id in _whitelist_cache:
-        return _whitelist_cache[guild_id]
+    cached = _cache_get(_whitelist_cache, guild_id)
+    if cached is not None:
+        return cached
         
     try:
         response = table("guild_whitelist").select("user_id").eq("guild_id", guild_id).execute()
         res = [row["user_id"] for row in response.data] if response.data else []
-        _whitelist_cache[guild_id] = res
+        _cache_set(_whitelist_cache, guild_id, res)
         return res
     except Exception as e:
         logger.error(f"Error getting whitelist for guild {guild_id}: {e}")
@@ -191,9 +213,10 @@ def add_to_whitelist(guild_id: str, user_id: str, reason: Optional[str] = None, 
         }
         response = table("guild_whitelist").upsert(data, on_conflict="guild_id,user_id").execute()
         if response.data:
-            if guild_id in _whitelist_cache:
-                if user_id not in _whitelist_cache[guild_id]:
-                    _whitelist_cache[guild_id].append(user_id)
+            cached = _cache_get(_whitelist_cache, guild_id)
+            if cached is not None and user_id not in cached:
+                cached.append(user_id)
+                _cache_set(_whitelist_cache, guild_id, cached)
             return True
         return False
     except Exception as e:
@@ -209,9 +232,10 @@ def remove_from_whitelist(guild_id: str, user_id: str) -> bool:
     try:
         response = table("guild_whitelist").delete().eq("guild_id", guild_id).eq("user_id", user_id).execute()
         if response.data:
-            if guild_id in _whitelist_cache:
-                if user_id in _whitelist_cache[guild_id]:
-                    _whitelist_cache[guild_id].remove(user_id)
+            cached = _cache_get(_whitelist_cache, guild_id)
+            if cached is not None and user_id in cached:
+                cached.remove(user_id)
+                _cache_set(_whitelist_cache, guild_id, cached)
             return True
         return False
     except Exception as e:
@@ -316,13 +340,14 @@ def get_guild_command_configs(guild_id: str) -> List[Dict[str, Any]]:
     Fetch all command configurations for a guild.
     """
     guild_id = str(guild_id)
-    if guild_id in _command_configs_cache:
-        return _command_configs_cache[guild_id]
+    cached = _cache_get(_command_configs_cache, guild_id)
+    if cached is not None:
+        return cached
         
     try:
         response = table("command_configs").select("*").eq("guild_id", guild_id).execute()
         res = response.data or []
-        _command_configs_cache[guild_id] = res
+        _cache_set(_command_configs_cache, guild_id, res)
         return res
     except Exception as e:
         logger.error(f"Error fetching command configs for guild {guild_id}: {e}")
@@ -352,9 +377,11 @@ def update_command_config(guild_id: str, command_name: str, settings: Dict[str, 
         }
         response = table("command_configs").upsert(data, on_conflict="guild_id,command_name").execute()
         if response.data:
-            if guild_id in _command_configs_cache:
-                _command_configs_cache[guild_id] = [c for c in _command_configs_cache[guild_id] if c.get("command_name") != command_name]
-                _command_configs_cache[guild_id].append(response.data[0])
+            cached = _cache_get(_command_configs_cache, guild_id)
+            if cached is not None:
+                updated_list = [c for c in cached if c.get("command_name") != command_name]
+                updated_list.append(response.data[0])
+                _cache_set(_command_configs_cache, guild_id, updated_list)
             return True
         return False
     except Exception as e:
@@ -715,7 +742,7 @@ def remove_shop_item(guild_id: str, item_name: str) -> bool:
 def get_inventory(guild_id: str, user_id: str) -> List[Dict[str, Any]]:
     """Get a user's inventory with item details joined."""
     try:
-        response = table("economy_inventory").select(f"quantity, {table_name('economy_shop')}(*)").eq("guild_id", str(guild_id)).eq("user_id", str(user_id)).execute()
+        response = table("economy_inventory").select(f"item_id, quantity, {table_name('economy_shop')}(*)").eq("guild_id", str(guild_id)).eq("user_id", str(user_id)).execute()
         return response.data or []
     except Exception as e:
         logger.error(f"Error fetching inventory for {user_id}: {e}")
