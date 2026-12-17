@@ -164,6 +164,16 @@ class TestRemoteTasksCog(unittest.IsolatedAsyncioTestCase):
             stats_cog.stats_loop.cancel.assert_called_once()
             stats_cog.stats_loop.change_interval.assert_not_called()
 
+    async def test_remote_tasks_loops_wait_until_ready_before_first_tick(self):
+        from src.bot.cogs.remote_tasks import RemoteTasksCog
+
+        bot = MagicMock()
+        bot.wait_until_ready = AsyncMock()
+        cog = RemoteTasksCog(bot, start_loops=False)
+        await cog._before_poll_tasks()
+        await cog._before_heartbeat()
+        self.assertEqual(bot.wait_until_ready.await_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

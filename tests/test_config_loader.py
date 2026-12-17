@@ -177,6 +177,30 @@ class TestTablesAndConfigLoader(unittest.TestCase):
         with self.assertRaises(SystemExit):
             bot_main.resolve_run_mode(["--mode", "invalid"])
 
+    def test_get_supabase_client_uses_thread_local_clients(self):
+        import threading
+        from src import config
+
+        os.environ["SUPABASE_URL"] = "https://demo.supabase.co"
+        os.environ["SUPABASE_SERVICE_ROLE_KEY"] = "service_secret_123"
+        config._thread_local = threading.local()
+        clients = []
+        with patch("src.config.create_client", side_effect=lambda *_a, **_kw: MagicMock()) as mock_cc:
+            c1 = config.get_supabase_client()
+            c1_again = config.get_supabase_client()
+            self.assertIs(c1, c1_again)
+
+            def worker():
+                clients.append(config.get_supabase_client())
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join()
+
+        self.assertEqual(len(clients), 1)
+        self.assertIsNot(c1, clients[0])
+        self.assertEqual(mock_cc.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

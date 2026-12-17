@@ -1,11 +1,17 @@
 import logging
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+import httpx
 from dotenv import load_dotenv
 from supabase import Client, create_client
+try:
+    from supabase.lib.client_options import SyncClientOptions
+except ImportError:  # pragma: no cover
+    SyncClientOptions = None
 
 from src.db.tables import table_name
 
@@ -46,6 +52,7 @@ _DEFAULTS: Dict[str, str] = {
 
 _supabase_client: Optional[Client] = None
 _supabase_creds: Optional[Tuple[str, str]] = None
+_thread_local = threading.local()
 _resolved_values: Dict[str, Any] = {}
 
 SUPABASE_URL: Optional[str] = None
@@ -93,8 +100,15 @@ def get_bootstrap_supabase_creds() -> Tuple[Optional[str], Optional[str]]:
     return url, key
 
 
+def _build_supabase_client(url: str, key: str) -> Client:
+    if SyncClientOptions is not None:
+        options = SyncClientOptions(httpx_client=httpx.Client(http2=False, timeout=20.0))
+        return create_client(url, key, options=options)
+    return create_client(url, key)
+
+
 def get_supabase_client(force_refresh: bool = False) -> Client:
-    """Return a cached Supabase client initialized from bootstrap credentials."""
+    """Return a thread-local Supabase client initialized from bootstrap credentials."""
     global _supabase_client, _supabase_creds
     url, key = get_bootstrap_supabase_creds()
     if not url or not key:
@@ -105,10 +119,15 @@ def get_supabase_client(force_refresh: bool = False) -> Client:
     if not url.startswith(("http://", "https://")):
         raise ValueError(f"Invalid SUPABASE_URL scheme: must start with http:// or https://")
 
-    if force_refresh or _supabase_client is None or _supabase_creds != (url, key):
-        _supabase_client = create_client(url, key)
+    local_client = getattr(_thread_local, "client", None)
+    local_creds = getattr(_thread_local, "creds", None)
+    if force_refresh or local_client is None or local_creds != (url, key):
+        local_client = _build_supabase_client(url, key)
+        _thread_local.client = local_client
+        _thread_local.creds = (url, key)
+        _supabase_client = local_client
         _supabase_creds = (url, key)
-    return _supabase_client
+    return local_client
 
 
 def _fetch_k_config(client: Optional[Client] = None) -> Dict[str, str]:

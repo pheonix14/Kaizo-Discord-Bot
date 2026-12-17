@@ -184,6 +184,14 @@ class RemoteTasksCog(commands.Cog, name="RemoteTasks"):
         if self.bot.is_ready():
             await self.publish_heartbeat()
 
+    @poll_tasks_loop.before_loop
+    async def _before_poll_tasks(self):
+        await self.bot.wait_until_ready()
+
+    @heartbeat_loop.before_loop
+    async def _before_heartbeat(self):
+        await self.bot.wait_until_ready()
+
     async def publish_heartbeat(self) -> None:
         """Upsert live bot metrics into `k_awake_telemetry` for remote `kserver/` status checks."""
         try:
