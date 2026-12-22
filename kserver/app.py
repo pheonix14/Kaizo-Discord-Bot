@@ -6,6 +6,7 @@ in host environment variables. All other settings/secrets load from Supabase `k_
 """
 
 import datetime
+import getpass
 import hashlib
 import json
 import logging
@@ -528,6 +529,26 @@ def callback():
     try:
         token_resp.raise_for_status()
     except httpx.HTTPStatusError:
+        try:
+            error_body = token_resp.json()
+        except Exception:
+            error_body = {}
+        if error_body.get("error") == "invalid_client":
+            logger.error("Discord rejected the configured OAuth client credentials.")
+            secret = getpass.getpass("Enter the current Discord OAuth client secret for app "
+                                      f"{config.DISCORD_APP_ID}: ").strip()
+            if not secret:
+                return "Discord OAuth client secret was not provided.", 400
+            config._save_local_env({"DISCORD_CLIENT_SECRET": secret})
+            try:
+                config.get_supabase_client().table("k_config").upsert(
+                    {"key": "DISCORD_CLIENT_SECRET", "value": secret},
+                    on_conflict="key",
+                ).execute()
+            except Exception as exc:
+                logger.warning(f"Could not update DISCORD_CLIENT_SECRET in Supabase: {exc}")
+            config.DISCORD_CLIENT_SECRET = secret
+            return "Discord OAuth client secret updated. Please retry Login with Discord.", 400
         return f"Discord API Error: {token_resp.text}", 400
 
     access_token = token_resp.json()["access_token"]
@@ -1736,5 +1757,16 @@ if __name__ == "__main__":
     bind_host = cli_args.host or config.HOST
     bind_port = cli_args.port or config.PORT
     open_host = "127.0.0.1" if bind_host == "0.0.0.0" else bind_host
-    logger.info(f"Starting kserver control panel on http://{bind_host}:{bind_port} (open http://{open_host}:{bind_port})")
+    dashboard_url = f"http://{open_host}:{bind_port}"
+    print(f"Dashboard: {dashboard_url}", flush=True)
+    print(f"Login with Discord: {dashboard_url}/login", flush=True)
+    if config.DISCORD_APP_ID:
+        invite_url = (
+            "https://discord.com/oauth2/authorize"
+            f"?client_id={config.DISCORD_APP_ID}&permissions=8&scope=bot%20applications.commands"
+        )
+        print(f"Administrator invite: {invite_url}", flush=True)
+    else:
+        print("Administrator invite: unavailable (DISCORD_APP_ID is missing)", flush=True)
+    logger.info(f"Starting kserver control panel on http://{bind_host}:{bind_port} (open {dashboard_url})")
     app.run(host=bind_host, port=bind_port, debug=False)

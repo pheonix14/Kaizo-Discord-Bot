@@ -179,15 +179,16 @@ def reload_config(client: Optional[Client] = None) -> Dict[str, Any]:
 
     resolved: Dict[str, Any] = {}
     for k in MANAGED_KEYS:
-        env_val = _clean_env(k)
-        if env_val is not None:
-            resolved[k] = env_val
-        elif k in db_values:
+        if k in db_values:
             resolved[k] = db_values[k]
-        elif k in _DEFAULTS:
-            resolved[k] = _DEFAULTS[k]
         else:
-            resolved[k] = None
+            env_val = _clean_env(k)
+            if env_val is not None:
+                resolved[k] = env_val
+            elif k in _DEFAULTS:
+                resolved[k] = _DEFAULTS[k]
+            else:
+                resolved[k] = None
 
     HOST = str(resolved["HOST"] or "127.0.0.1")
     try:

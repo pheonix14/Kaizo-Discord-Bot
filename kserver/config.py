@@ -1,5 +1,6 @@
 """Standalone configuration loader for `kserver/` (Supabase bootstrap + `k_config`)."""
 
+import getpass
 import logging
 import os
 import re
@@ -142,6 +143,44 @@ def _fetch_k_config(client: Optional[Client] = None) -> Dict[str, str]:
         return {}
 
 
+def _save_local_env(values: Dict[str, str]) -> None:
+    lines = ENV_PATH.read_text(encoding="utf-8").splitlines() if ENV_PATH.exists() else []
+    for key, value in values.items():
+        prefix = f"{key}="
+        for index, line in enumerate(lines):
+            if line.startswith(prefix):
+                lines[index] = f"{prefix}{value}"
+                break
+        else:
+            lines.append(f"{prefix}{value}")
+    ENV_PATH.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+
+
+def _prompt_missing_local(resolved: Dict[str, Any]) -> None:
+    if is_cloud_runtime():
+        return
+    prompts = {
+        "DISCORD_APP_ID": ("Discord application ID", input),
+        "DISCORD_BOT_TOKEN": ("Discord bot token", getpass.getpass),
+        "DISCORD_CLIENT_SECRET": ("Discord OAuth client secret", getpass.getpass),
+        "FLASK_SECRET_KEY": ("Flask session secret", getpass.getpass),
+        "DISCORD_REDIRECT_URI": ("Discord OAuth redirect URI [http://127.0.0.1:8000/callback]", input),
+    }
+    missing = {}
+    for key, (label, reader) in prompts.items():
+        if resolved.get(key):
+            continue
+        value = reader(f"{label}: ").strip()
+        if key == "DISCORD_REDIRECT_URI" and not value:
+            value = "http://127.0.0.1:8000/callback"
+        if value:
+            missing[key] = value
+            resolved[key] = value
+    if missing:
+        _save_local_env(missing)
+        logger.info("Saved missing local fallback value(s) to kserver/.env")
+
+
 def reload_config(client: Optional[Client] = None) -> Dict[str, Any]:
     global SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_SECRET_KEY
     global DISCORD_APP_ID, DISCORD_BOT_TOKEN, DISCORD_CLIENT_SECRET
@@ -161,15 +200,18 @@ def reload_config(client: Optional[Client] = None) -> Dict[str, Any]:
     db_values = _fetch_k_config(client=client)
     resolved: Dict[str, Any] = {}
     for k in MANAGED_KEYS:
-        env_val = _clean_env(k)
-        if env_val is not None:
-            resolved[k] = env_val
-        elif k in db_values:
+        if k in db_values:
             resolved[k] = db_values[k]
-        elif k in _DEFAULTS:
-            resolved[k] = _DEFAULTS[k]
         else:
-            resolved[k] = None
+            env_val = _clean_env(k)
+            if env_val is not None:
+                resolved[k] = env_val
+            elif k in _DEFAULTS:
+                resolved[k] = _DEFAULTS[k]
+            else:
+                resolved[k] = None
+
+    _prompt_missing_local(resolved)
 
     HOST = str(resolved["HOST"] or "0.0.0.0")
     try:

@@ -55,23 +55,44 @@ class KaizoBot(commands.Bot):
                 except Exception as e:
                     logger.error(f"Failed to load cog {cog_path}: {e}")
 
+        # discord.py 2.7.1 can load hybrid prefix/slash commands without adding
+        # their app-command counterparts to the tree in some cog configurations.
+        registered_hybrid = 0
+        for cog in list(self.cogs.values()):
+            for command in getattr(cog, "__cog_commands__", ()):
+                if command.parent is not None:
+                    continue
+                if isinstance(command, (commands.HybridCommand, commands.HybridGroup)):
+                    app_command = getattr(command, "__discord_app_commands_unwrap__", None)
+                    if app_command is not None:
+                        try:
+                            self.tree.add_command(app_command)
+                            registered_hybrid += 1
+                        except Exception as exc:
+                            logger.debug(f"Could not register hybrid app command {command.name}: {exc}")
+        if registered_hybrid:
+            logger.info(f"Registered {registered_hybrid} hybrid application command groups/commands.")
+
         # Sync slash commands globally once on startup in setup_hook
         try:
-            await self.tree.sync()
-            logger.info("Application command tree synced globally in setup_hook.")
+            logger.info(f"Application command tree contains {len(getattr(self.tree, '_children', {}))} root commands before sync.")
+            synced = await self.tree.sync()
+            logger.info(f"Synced {len(synced)} application commands globally in setup_hook.")
         except Exception as e:
             logger.error(f"Failed to sync command tree in setup_hook: {e}")
 
     async def on_ready(self):
         logger.info(f"Kaizo Engine connected to Discord as: {self.user} (ID: {self.user.id})")
-        
-        # Verify and sync guild settings in DB for all active guilds (offloaded to thread)
+
+        # Guild sync makes all slash commands available immediately after the bot joins or restarts.
         for guild in self.guilds:
             try:
+                synced = await self.tree.sync(guild=guild)
+                logger.info(f"Synced {len(synced)} application commands for guild {guild.name} (ID: {guild.id})")
                 await asyncio.to_thread(db_client.get_guild_settings, guild.id, guild.name)
                 logger.info(f"Synced guild settings for {guild.name} (ID: {guild.id})")
             except Exception as e:
-                logger.error(f"Failed to sync settings for guild {guild.id}: {e}")
+                logger.error(f"Failed to sync guild {guild.name}: {e}")
 
 def int_or_none(val):
     try:
