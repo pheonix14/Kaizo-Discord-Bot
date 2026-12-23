@@ -3,6 +3,7 @@ from discord.ext import commands
 from discord import app_commands
 import json
 import io
+from src.bot.presence import refresh_bot_status, set_bot_activity
 
 class BuilderHelpView(discord.ui.View):
     def __init__(self, author_id: int):
@@ -129,15 +130,17 @@ class ServerBuilderCog(commands.Cog, name="Server Builder"):
             return await ctx.send("Invalid JSON file.")
             
         await ctx.send("Importing template... This might take a while.")
-        
-        # In a real bot, we'd delete existing channels first (or have a nuke command)
-        for cat_data in data.get("categories", []):
-            cat = await ctx.guild.create_category(cat_data["name"])
-            for chan in cat_data.get("channels", []):
-                if chan["type"] == "text":
-                    await cat.create_text_channel(chan["name"])
-                elif chan["type"] == "voice":
-                    await cat.create_voice_channel(chan["name"])
+        await set_bot_activity(self.bot, "Importing server template...", discord.ActivityType.playing)
+        try:
+            for cat_data in data.get("categories", []):
+                cat = await ctx.guild.create_category(cat_data["name"])
+                for chan in cat_data.get("channels", []):
+                    if chan["type"] == "text":
+                        await cat.create_text_channel(chan["name"])
+                    elif chan["type"] == "voice":
+                        await cat.create_voice_channel(chan["name"])
+        finally:
+            await refresh_bot_status(self.bot)
                     
         await ctx.send(embed=discord.Embed(description="Template imported successfully.", color=discord.Color.green()))
 
@@ -177,18 +180,22 @@ class ServerBuilderCog(commands.Cog, name="Server Builder"):
 
     @serverbuilder.command(name="audit", description="Check for missing or broken permission overrides.")
     async def server_audit(self, ctx: commands.Context):
-        issues = 0
-        for channel in ctx.guild.channels:
-            if isinstance(channel, discord.TextChannel):
-                overrides = channel.overwrites_for(ctx.guild.default_role)
-                if overrides.read_messages is False and len(channel.changed_roles) == 0:
-                    issues += 1
-                    
-        desc = f"Found {issues} channels that are completely hidden to everyone with no role overrides."
-        if issues == 0:
-            desc = "Server permissions look healthy."
-            
-        await ctx.send(embed=discord.Embed(title="Server Audit", description=desc, color=0x3498DB))
+        await set_bot_activity(self.bot, "Auditing server permissions...", discord.ActivityType.watching)
+        try:
+            issues = 0
+            for channel in ctx.guild.channels:
+                if isinstance(channel, discord.TextChannel):
+                    overrides = channel.overwrites_for(ctx.guild.default_role)
+                    if overrides.read_messages is False and len(channel.changed_roles) == 0:
+                        issues += 1
+                        
+            desc = f"Found {issues} channels that are completely hidden to everyone with no role overrides."
+            if issues == 0:
+                desc = "Server permissions look healthy."
+                
+            await ctx.send(embed=discord.Embed(title="Server Audit", description=desc, color=0x3498DB))
+        finally:
+            await refresh_bot_status(self.bot)
 
 
 async def setup(bot: commands.Bot):

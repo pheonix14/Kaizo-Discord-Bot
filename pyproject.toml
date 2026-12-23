@@ -1,6 +1,6 @@
 [project]
 name = "kaizo-discord-bot"
-version = "1.0.1"
+version = "1.0.2"
 description = "Kaizo Discord Bot - Advanced Modular Discord Bot & Dashboard"
 authors = [{ name = "pheonix14" }]
 license = { text = "MIT" }

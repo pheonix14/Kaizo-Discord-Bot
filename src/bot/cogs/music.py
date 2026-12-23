@@ -11,6 +11,7 @@ import tempfile
 import uuid
 import re
 from pathlib import Path
+from src.bot.presence import refresh_bot_status, set_bot_activity
 
 def clean_error_message(error):
     # Remove ANSI escape sequences
@@ -344,6 +345,7 @@ class MusicCog(commands.Cog, name="Music"):
                 player.queue.append(song)
         else:
             player.current = None
+            await refresh_bot_status(self.bot)
             return await ctx.send("Queue finished.")
 
         player.current = song
@@ -379,16 +381,22 @@ class MusicCog(commands.Cog, name="Music"):
                         pass
                 if ctx.voice_client and ctx.voice_client.is_connected():
                     asyncio.run_coroutine_threadsafe(self.play_next(ctx), self.bot.loop)
+                else:
+                    asyncio.run_coroutine_threadsafe(refresh_bot_status(self.bot), self.bot.loop)
 
             ctx.voice_client.play(source, after=playback_finished)
+            await set_bot_activity(self.bot, source.title or "music", discord.ActivityType.listening)
             await ctx.send(embed=discord.Embed(description=f"Now Playing: **{source.title}**\nRequested by: **{source.requester}**", color=0x3498DB))
         except Exception as e:
             await ctx.send(f"Error playing track: {clean_error_message(e)}")
             if player.loop_mode == "song":
                 player.current = None
+                await refresh_bot_status(self.bot)
                 return
             if ctx.voice_client and ctx.voice_client.is_connected():
                 await self.play_next(ctx)
+            else:
+                await refresh_bot_status(self.bot)
 
     # ── Group ────────────────────────────────────────────────────────────────
     
@@ -421,9 +429,15 @@ class MusicCog(commands.Cog, name="Music"):
             player = self.get_player(ctx.guild.id)
             player.queue.clear()
             player.current = None
+            await refresh_bot_status(self.bot)
             await ctx.send(embed=discord.Embed(description="Disconnected.", color=discord.Color.green()))
         else:
             await ctx.send("I am not in a voice channel.")
+
+    @commands.hybrid_command(name="play", description="Play a song from YouTube.")
+    @app_commands.describe(query="Song name or URL")
+    async def play_top(self, ctx: commands.Context, *, query: str):
+        await self.play(ctx, query=query)
 
     @music.command(name="play", description="Play a song from YouTube.")
     @app_commands.describe(query="Song name or URL")
@@ -482,19 +496,23 @@ class MusicCog(commands.Cog, name="Music"):
         if ctx.voice_client:
             player = self.get_player(ctx.guild.id)
             player.queue.clear()
+            player.current = None
             ctx.voice_client.stop()
+            await refresh_bot_status(self.bot)
             await ctx.send(embed=discord.Embed(description="Stopped the music and cleared the queue.", color=discord.Color.red()))
 
     @music.command(name="pause", description="Pause the current song.")
     async def pause(self, ctx: commands.Context):
         if ctx.voice_client and ctx.voice_client.is_playing():
             ctx.voice_client.pause()
+            await refresh_bot_status(self.bot)
             await ctx.send(embed=discord.Embed(description="Paused the music.", color=discord.Color.orange()))
 
     @music.command(name="resume", description="Resume the paused song.")
     async def resume(self, ctx: commands.Context):
         if ctx.voice_client and ctx.voice_client.is_paused():
             ctx.voice_client.resume()
+            await refresh_bot_status(self.bot)
             await ctx.send(embed=discord.Embed(description="Resumed the music.", color=discord.Color.green()))
 
     @music.command(name="queue", description="Show the current music queue.")

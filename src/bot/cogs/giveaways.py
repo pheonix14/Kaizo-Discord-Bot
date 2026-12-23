@@ -5,6 +5,7 @@ import random
 import asyncio
 import datetime
 import logging
+from src.bot.presence import refresh_bot_status, set_bot_activity
 from src.db import client as db_client
 
 logger = logging.getLogger("kaizo_bot.giveaways")
@@ -381,6 +382,7 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
             embed = _build_giveaway_embed(data, embed_config, end_dt, len(embed_config.get("participants", [])))
                 
             # Send message with interactive button view
+            await set_bot_activity(self.bot, f"Giveaway: {data.get('prize', 'Prize')}", discord.ActivityType.playing)
             view = GiveawayView(db_id, self.bot)
             msg = await channel.send(embed=embed, view=view)
             self.bot.add_view(view)
@@ -399,6 +401,7 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
             return False
         finally:
             self._sending_giveaways.discard(db_id)
+            await refresh_bot_status(self.bot)
 
     async def _end_giveaway_persistent(self, db_id: str, delay: float):
         await asyncio.sleep(delay)

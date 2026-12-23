@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 import discord
 from discord.ext import commands, tasks
 
+from src.bot.presence import refresh_bot_status, set_bot_activity
 from src.db import client as db_client
 from src.web import fonts
 
@@ -240,11 +241,23 @@ class RemoteTasksCog(commands.Cog, name="RemoteTasks"):
             await asyncio.to_thread(self._update_task, task_id, status="error", message=f"Unsupported action: {action}")
             return
 
+        status_labels = {
+            "server_font_apply": "Styling server channels...",
+            "server_bulkpermissions": "Updating channel permissions...",
+            "server_apply_layout": "Applying server layout...",
+            "server_template_apply": f"Building {SERVER_TEMPLATES.get(str(payload.get('template_id') or ''), {}).get('name', 'server template')}...",
+            "stats_refresh_all": "Refreshing server stats...",
+            "create_mute_role": "Configuring mute role...",
+            "stats_interval_val": "Updating stats interval...",
+        }
         try:
+            await set_bot_activity(self.bot, status_labels[action], discord.ActivityType.playing)
             await handler(task_id, guild, payload)
         except Exception as exc:
             logger.error(f"Remote task {task_id} ({action}) failed: {exc}")
             await asyncio.to_thread(self._update_task, task_id, status="error", message=str(exc))
+        finally:
+            await refresh_bot_status(self.bot)
 
     async def _handle_font_apply(self, task_id: str, guild: discord.Guild, payload: Dict[str, Any]) -> None:
         font_id = str(payload.get("font_id") or "")

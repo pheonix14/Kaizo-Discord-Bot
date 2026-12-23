@@ -292,6 +292,11 @@ class TempVCCog(commands.Cog, name="Temp VC"):
             msg = await ctx.send(embed=view.make_embed(), view=view)
             view.message = msg
             
+    @tempvc_group.command(name="setup", description="Setup the Temp VC system.")
+    @commands.has_permissions(administrator=True)
+    async def tempvc_setup(self, ctx: commands.Context):
+        await self.vc_setup(ctx)
+
     @tempvc_group.command(name="list", description="List all active Temp VCs.")
     async def tempvc_list(self, ctx: commands.Context):
         res = await asyncio.to_thread(db_client.table("temp_voice_channels").select("*").eq("guild_id", str(ctx.guild.id)).execute)
