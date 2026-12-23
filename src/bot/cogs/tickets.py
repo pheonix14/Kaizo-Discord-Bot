@@ -199,6 +199,185 @@ async def deploy_ticket_panel(
     }
 
 
+def _is_voice_named_category(name: str) -> bool:
+    low = (name or "").lower()
+    return any(tok in low for tok in ("voice", "vc", "lounge"))
+
+
+async def _ensure_support_role(
+    guild: discord.Guild,
+    settings: Dict[str, Any],
+) -> Optional[discord.Role]:
+    role_id = _safe_int(settings.get("ticket_support_role"))
+    if role_id is not None:
+        role = guild.get_role(role_id)
+        if role is not None and not getattr(role, "managed", False):
+            return role
+
+    preferred_names = ("ticket support", "support staff", "support", "staff")
+    for candidate in getattr(guild, "roles", None) or []:
+        if getattr(candidate, "is_default", lambda: False)() or getattr(candidate, "managed", False):
+            continue
+        if (getattr(candidate, "name", "") or "").strip().lower() in preferred_names:
+            return candidate
+
+    try:
+        return await guild.create_role(
+            name="Ticket Support",
+            color=discord.Color(0x0AFFE4),
+            reason="Kaizo Auto Ticket Setup",
+        )
+    except discord.Forbidden:
+        logger.warning(f"Missing Manage Roles permission to create Ticket Support role in {guild.id}")
+        return None
+
+
+async def _ensure_tickets_category(
+    guild: discord.Guild,
+    settings: Dict[str, Any],
+    explicit_category: Optional[discord.CategoryChannel] = None,
+) -> Optional[discord.CategoryChannel]:
+    if explicit_category is not None:
+        return explicit_category
+
+    cat_id = _safe_int(settings.get("ticket_category"))
+    if cat_id is not None:
+        existing = await _resolve_channel(guild, cat_id)
+        if isinstance(existing, discord.CategoryChannel) and not _is_voice_named_category(existing.name):
+            return existing
+
+    for cat in getattr(guild, "categories", None) or []:
+        cname = (getattr(cat, "name", "") or "").lower()
+        if "ticket" in cname or cname.strip() in ("support", "help desk"):
+            return cat
+
+    try:
+        return await guild.create_category("Tickets", reason="Kaizo Auto Ticket Setup")
+    except discord.Forbidden:
+        logger.warning(f"Missing Manage Channels permission to create Tickets category in {guild.id}")
+        return None
+
+
+async def _ensure_ticket_log_channel(
+    guild: discord.Guild,
+    settings: Dict[str, Any],
+    category: Optional[discord.CategoryChannel],
+    support_role: Optional[discord.Role] = None,
+) -> Optional[discord.TextChannel]:
+    log_id = _safe_int(settings.get("ticket_log_channel"))
+    if log_id is not None:
+        existing = await _resolve_channel(guild, log_id)
+        if isinstance(existing, discord.TextChannel):
+            return existing
+
+    for ch in getattr(guild, "text_channels", None) or []:
+        if (getattr(ch, "name", "") or "").lower() in ("ticket-logs", "ticket-log"):
+            return ch
+
+    overwrites: Dict[Any, discord.PermissionOverwrite] = {
+        guild.default_role: discord.PermissionOverwrite(read_messages=False),
+    }
+    if getattr(guild, "me", None) is not None:
+        overwrites[guild.me] = discord.PermissionOverwrite(
+            read_messages=True,
+            send_messages=True,
+            embed_links=True,
+            attach_files=True,
+            manage_channels=True,
+            read_message_history=True,
+        )
+    if support_role is not None:
+        overwrites[support_role] = discord.PermissionOverwrite(
+            read_messages=True,
+            read_message_history=True,
+            send_messages=False,
+        )
+
+    try:
+        return await guild.create_text_channel(
+            name="ticket-logs",
+            category=category,
+            overwrites=overwrites,
+            reason="Kaizo Auto Ticket Setup",
+        )
+    except discord.Forbidden:
+        logger.warning(f"Missing Manage Channels permission to create #ticket-logs in {guild.id}")
+        return None
+
+
+async def auto_setup_ticket_channel(
+    guild: discord.Guild,
+    panel_channel: discord.TextChannel,
+    category: Optional[discord.CategoryChannel] = None,
+    bot_user_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """One-step ticket setup: ensure Support role, Tickets category, #ticket-logs, save settings, lock channel & post Open Ticket panel."""
+    if not isinstance(panel_channel, discord.TextChannel):
+        return {"success": False, "error": "Please select a valid text channel."}
+
+    settings = await asyncio.to_thread(db_client.get_guild_settings, str(guild.id))
+    support_role = await _ensure_support_role(guild, settings)
+    tickets_cat = await _ensure_tickets_category(guild, settings, explicit_category=category)
+    log_channel = await _ensure_ticket_log_channel(guild, settings, tickets_cat, support_role=support_role)
+
+    warn_th = settings.get("warn_thresholds") or {}
+    if isinstance(warn_th, str):
+        import json as _json
+        try:
+            warn_th = _json.loads(warn_th)
+        except Exception:
+            warn_th = {}
+    if not isinstance(warn_th, dict):
+        warn_th = {}
+    tickets_sub = warn_th.get("tickets") if isinstance(warn_th.get("tickets"), dict) else {}
+    tickets_sub["ticket_panel_channel"] = str(panel_channel.id)
+    warn_th["tickets"] = tickets_sub
+
+    panel_msg_text = str(settings.get("ticket_panel_message") or "").strip()
+    if not panel_msg_text:
+        panel_msg_text = "Need help from our team? Click **Open Ticket** below to open a private support channel."
+
+    ticket_limit = max(1, int(settings.get("ticket_limit") or 1))
+    db_updates: Dict[str, Any] = {
+        "ticket_enabled": True,
+        "ticket_limit": ticket_limit,
+        "ticket_panel_message": panel_msg_text,
+        "warn_thresholds": warn_th,
+    }
+    if tickets_cat is not None:
+        db_updates["ticket_category"] = str(tickets_cat.id)
+    if support_role is not None:
+        db_updates["ticket_support_role"] = str(support_role.id)
+    if log_channel is not None:
+        db_updates["ticket_log_channel"] = str(log_channel.id)
+
+    try:
+        await asyncio.to_thread(db_client.update_guild_settings, str(guild.id), db_updates)
+    except Exception as exc:
+        logger.warning(f"Failed saving auto ticket settings for guild {guild.id}: {exc}")
+
+    merged = dict(settings)
+    merged.update(db_updates)
+    merged["ticket_panel_channel"] = str(panel_channel.id)
+
+    deploy_res = await deploy_ticket_panel(guild, merged, bot_user_id=bot_user_id)
+    if not deploy_res.get("success"):
+        return deploy_res
+
+    return {
+        "success": True,
+        "panel_channel_id": str(panel_channel.id),
+        "panel_channel_name": panel_channel.name,
+        "message_id": deploy_res.get("message_id"),
+        "category_id": str(tickets_cat.id) if tickets_cat else "",
+        "category_name": tickets_cat.name if tickets_cat else "Tickets",
+        "support_role_id": str(support_role.id) if support_role else "",
+        "support_role_name": support_role.name if support_role else "None",
+        "log_channel_id": str(log_channel.id) if log_channel else "",
+        "log_channel_name": log_channel.name if log_channel else "None",
+    }
+
+
 async def _log_ticket_event(
     guild: discord.Guild,
     settings: Dict[str, Any],
@@ -429,8 +608,8 @@ class TicketHelpView(discord.ui.View):
                 "description": "Create locked support ticket panels with an Open Ticket button.",
                 "fields": [
                     {
-                        "name": "• ticket setup [#channel]",
-                        "value": "Locks the ticket panel channel and posts the **Open Ticket** button.\n*Permissions Required:* `Manage Channels`\n*Usage:* `.ticket setup` or `/ticket setup`",
+                        "name": "• ticket setup [#channel] / ticket <#channel>",
+                        "value": "Auto-configures Support Role, Tickets Category, #ticket-logs, saves settings, locks the panel channel, and posts the **Open Ticket** button.\n*Permissions Required:* `Manage Channels`\n*Usage:* `.ticket #support`, `.ticket setup #support`, `.ticketpanel #support`, or `/ticket setup`",
                     },
                     {
                         "name": "• Panel Button: Open Ticket",
@@ -517,9 +696,62 @@ class TicketsCog(commands.Cog, name="Tickets"):
         self.bot.add_view(TicketPanel())
         self.bot.add_view(TicketView())
 
+    async def _run_ticket_auto_setup_ctx(
+        self,
+        ctx: commands.Context,
+        target_channel: Optional[discord.TextChannel] = None,
+        category: Optional[discord.CategoryChannel] = None,
+    ) -> None:
+        perms = getattr(ctx.author, "guild_permissions", None)
+        if not perms or not (perms.manage_channels or perms.administrator):
+            return await ctx.send("❌ You need `Manage Channels` permission to configure the ticket system.")
+
+        panel_ch = target_channel or ctx.channel
+        if not isinstance(panel_ch, discord.TextChannel):
+            return await ctx.send("❌ Please specify a valid text channel.")
+
+        if getattr(ctx, "interaction", None) and not ctx.interaction.response.is_done():
+            await ctx.defer(ephemeral=True)
+
+        bot_id = getattr(getattr(self.bot, "user", None), "id", None)
+        res = await auto_setup_ticket_channel(ctx.guild, panel_ch, category=category, bot_user_id=bot_id)
+        if not res.get("success"):
+            return await ctx.send(f"❌ {res.get('error', 'Failed to configure ticket channel.')}")
+
+        log_val = f"<#{res['log_channel_id']}>" if res.get("log_channel_id") else "None"
+        role_val = f"<@&{res['support_role_id']}>" if res.get("support_role_id") else "None"
+        summary = discord.Embed(
+            title="🎫 Ticket System Auto-Configured",
+            description=f"{panel_ch.mention} is now locked for members and hosts the **Open Ticket** button.",
+            color=0x10B981,
+        )
+        summary.add_field(name="Panel Channel", value=f"{panel_ch.mention} (🔒 Locked)", inline=True)
+        summary.add_field(name="Category", value=res.get("category_name") or "Tickets", inline=True)
+        summary.add_field(name="Support Role", value=role_val, inline=True)
+        summary.add_field(name="Log Channel", value=log_val, inline=True)
+
+        if getattr(ctx, "interaction", None):
+            await ctx.send(embed=summary, ephemeral=True)
+        else:
+            confirm_msg = await ctx.send(embed=summary)
+            if panel_ch.id == ctx.channel.id and confirm_msg is not None:
+                try:
+                    await confirm_msg.delete(delay=10.0)
+                except Exception:
+                    pass
+
     @commands.hybrid_group(name="ticket", description="Ticket system commands.", fallback="help")
-    async def ticket_group(self, ctx: commands.Context):
+    async def ticket_group(self, ctx: commands.Context, *, target: Optional[str] = None):
         if ctx.invoked_subcommand is None:
+            raw = (target or "").strip()
+            if raw:
+                if raw.lower() in ("here", "this", "thischannel"):
+                    return await self._run_ticket_auto_setup_ctx(ctx, ctx.channel)
+                try:
+                    conv_ch = await commands.TextChannelConverter().convert(ctx, raw)
+                    return await self._run_ticket_auto_setup_ctx(ctx, conv_ch)
+                except Exception:
+                    pass
             view = TicketHelpView(ctx.author.id)
             msg = await ctx.send(embed=view.make_embed(), view=view)
             view.message = msg
@@ -530,44 +762,41 @@ class TicketsCog(commands.Cog, name="Tickets"):
         msg = await ctx.send(embed=view.make_embed(), view=view)
         view.message = msg
 
-    @ticket_group.command(name="setup", description="Lock a channel and post the Open Ticket panel button.")
-    @app_commands.describe(channel="Text channel to lock and host the Open Ticket button (defaults to current channel)")
+    @commands.hybrid_command(
+        name="ticketpanel",
+        aliases=["setticket", "maketicket", "autoticket"],
+        description="Auto-configure and lock a channel as the Open Ticket panel.",
+    )
+    @app_commands.describe(
+        channel="Text channel to lock and host Open Ticket (defaults to current channel)",
+        category="Optional category where new tickets will be created",
+    )
     @commands.has_permissions(manage_channels=True)
-    async def ticket_setup(self, ctx: commands.Context, channel: Optional[discord.TextChannel] = None):
-        target_channel = channel or ctx.channel
-        if not isinstance(target_channel, discord.TextChannel):
-            return await ctx.send("❌ Please pick a valid text channel.")
+    async def ticketpanel_command(
+        self,
+        ctx: commands.Context,
+        channel: Optional[discord.TextChannel] = None,
+        category: Optional[discord.CategoryChannel] = None,
+    ):
+        await self._run_ticket_auto_setup_ctx(ctx, target_channel=channel, category=category)
 
-        settings = await asyncio.to_thread(db_client.get_guild_settings, str(ctx.guild.id))
-        merged = dict(settings)
-        merged["ticket_enabled"] = True
-        merged["ticket_panel_channel"] = str(target_channel.id)
-
-        try:
-            warn_th = merged.get("warn_thresholds") or {}
-            if not isinstance(warn_th, dict):
-                warn_th = {}
-            tickets_sub = warn_th.get("tickets") if isinstance(warn_th.get("tickets"), dict) else {}
-            tickets_sub["ticket_panel_channel"] = str(target_channel.id)
-            warn_th["tickets"] = tickets_sub
-            await asyncio.to_thread(
-                db_client.update_guild_settings,
-                str(ctx.guild.id),
-                {"ticket_enabled": True, "warn_thresholds": warn_th},
-            )
-        except Exception as exc:
-            logger.debug(f"Could not persist ticket panel channel during /ticket setup: {exc}")
-
-        bot_id = getattr(getattr(self.bot, "user", None), "id", None)
-        res = await deploy_ticket_panel(ctx.guild, merged, bot_user_id=bot_id)
-        if not res.get("success"):
-            return await ctx.send(f"❌ {res.get('error', 'Failed to deploy ticket panel.')}")
-
-        notice = f"✅ Locked {target_channel.mention} and posted the **Open Ticket** button!"
-        if getattr(ctx, "interaction", None):
-            await ctx.send(notice, ephemeral=True)
-        elif target_channel.id != ctx.channel.id:
-            await ctx.send(notice)
+    @ticket_group.command(
+        name="setup",
+        aliases=["auto", "channel", "panel", "make"],
+        description="Auto-setup category, support role, logs, lock channel, and post Open Ticket panel.",
+    )
+    @app_commands.describe(
+        channel="Text channel to lock and host the Open Ticket button (defaults to current channel)",
+        category="Optional category where new tickets will open",
+    )
+    @commands.has_permissions(manage_channels=True)
+    async def ticket_setup(
+        self,
+        ctx: commands.Context,
+        channel: Optional[discord.TextChannel] = None,
+        category: Optional[discord.CategoryChannel] = None,
+    ):
+        await self._run_ticket_auto_setup_ctx(ctx, target_channel=channel, category=category)
 
     @ticket_group.command(name="add", description="Add a user to the current ticket.")
     @commands.has_permissions(manage_channels=True)

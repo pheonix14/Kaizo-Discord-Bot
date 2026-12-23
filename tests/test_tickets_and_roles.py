@@ -232,6 +232,127 @@ class TestTicketSystemFixes(unittest.IsolatedAsyncioTestCase):
         log_channel.send.assert_awaited_once()
         channel.delete.assert_awaited_once()
 
+    async def test_auto_setup_ticket_channel_creates_missing_resources_locks_and_saves(self):
+        import discord
+        from src.bot.cogs.tickets import TicketPanel, auto_setup_ticket_channel
+
+        guild = MagicMock(spec=discord.Guild)
+        guild.id = 555
+        guild.name = "Test Server"
+        guild.default_role = MagicMock(spec=discord.Role)
+        guild.me = MagicMock(spec=discord.Member)
+        guild.me.id = 111
+        guild.roles = [guild.default_role]
+
+        voice_cat = MagicMock(spec=discord.CategoryChannel)
+        voice_cat.id = 9001
+        voice_cat.name = "planet voice channels"
+
+        tickets_cat = MagicMock(spec=discord.CategoryChannel)
+        tickets_cat.id = 9002
+        tickets_cat.name = "Tickets"
+
+        support_role = MagicMock(spec=discord.Role)
+        support_role.id = 7001
+        support_role.name = "Ticket Support"
+        support_role.mention = "<@&7001>"
+
+        panel_channel = MagicMock(spec=discord.TextChannel)
+        panel_channel.id = 8001
+        panel_channel.name = "support"
+        panel_channel.mention = "<#8001>"
+        panel_channel.overwrites_for.side_effect = lambda _t: discord.PermissionOverwrite()
+        panel_channel.set_permissions = AsyncMock()
+        async def empty_hist(limit=25):
+            if False:
+                yield None
+        panel_channel.history = empty_hist
+        sent_panel = MagicMock(id=3001)
+        panel_channel.send = AsyncMock(return_value=sent_panel)
+
+        logs_channel = MagicMock(spec=discord.TextChannel)
+        logs_channel.id = 8002
+        logs_channel.name = "ticket-logs"
+        logs_channel.mention = "<#8002>"
+
+        guild.categories = [voice_cat]
+        guild.text_channels = [panel_channel]
+        guild.get_role.return_value = None
+        guild.get_channel.side_effect = lambda cid: {9001: voice_cat, 8001: panel_channel, 9002: tickets_cat, 8002: logs_channel}.get(cid)
+        guild.create_role = AsyncMock(return_value=support_role)
+        guild.create_category = AsyncMock(return_value=tickets_cat)
+        guild.create_text_channel = AsyncMock(return_value=logs_channel)
+
+        with patch("src.bot.cogs.tickets.db_client") as mock_db:
+            mock_db.get_guild_settings.return_value = {
+                "guild_id": "555",
+                "ticket_enabled": False,
+                "ticket_category": "9001",  # voice-named category should NOT be reused by auto-setup
+                "warn_thresholds": {},
+            }
+            res = await auto_setup_ticket_channel(guild, panel_channel, bot_user_id=111)
+
+        self.assertTrue(res["success"])
+        guild.create_role.assert_awaited_once()
+        guild.create_category.assert_awaited_once()
+        guild.create_text_channel.assert_awaited_once()
+        self.assertEqual(res["category_id"], "9002")
+        self.assertEqual(res["support_role_id"], "7001")
+        self.assertEqual(res["log_channel_id"], "8002")
+        self.assertEqual(res["panel_channel_id"], "8001")
+
+        # Saved complete settings into DB including warn_thresholds["tickets"]
+        save_call = mock_db.update_guild_settings.call_args.args
+        saved_fields = save_call[1]
+        self.assertTrue(saved_fields["ticket_enabled"])
+        self.assertEqual(saved_fields["ticket_category"], "9002")
+        self.assertEqual(saved_fields["ticket_support_role"], "7001")
+        self.assertEqual(saved_fields["ticket_log_channel"], "8002")
+        self.assertEqual(saved_fields["warn_thresholds"]["tickets"]["ticket_panel_channel"], "8001")
+        self.assertIsInstance(panel_channel.send.await_args.kwargs["view"], TicketPanel)
+
+    async def test_prefix_ticket_channel_command_and_ticketpanel_alias_work(self):
+        import discord
+        from src.bot.cogs.tickets import TicketsCog
+
+        bot = MagicMock()
+        bot.user = MagicMock(id=111)
+        cog = TicketsCog(bot)
+
+        panel_ch = MagicMock(spec=discord.TextChannel)
+        panel_ch.id = 8001
+        panel_ch.mention = "<#8001>"
+
+        ctx = MagicMock()
+        ctx.guild = MagicMock(spec=discord.Guild)
+        ctx.guild.id = 555
+        ctx.channel = panel_ch
+        ctx.invoked_subcommand = None
+        ctx.interaction = None
+        ctx.author = MagicMock(spec=discord.Member)
+        ctx.author.guild_permissions = discord.Permissions(manage_channels=True)
+        ctx.send = AsyncMock()
+
+        auto_result = {
+            "success": True,
+            "panel_channel_id": "8001",
+            "category_name": "Tickets",
+            "support_role_name": "Ticket Support",
+            "log_channel_id": "8002",
+        }
+
+        with patch("discord.ext.commands.TextChannelConverter.convert", new=AsyncMock(return_value=panel_ch)), patch(
+            "src.bot.cogs.tickets.auto_setup_ticket_channel", new=AsyncMock(return_value=auto_result)
+        ) as mock_auto:
+            # `.ticket <#8001>`
+            await cog.ticket_group.callback(cog, ctx, target="<#8001>")
+            mock_auto.assert_awaited_once()
+
+        # Verify aliases/commands exist on cog
+        self.assertIn("auto", cog.ticket_setup.aliases)
+        self.assertIn("channel", cog.ticket_setup.aliases)
+        self.assertTrue(hasattr(cog, "ticketpanel_command"))
+
 
 class TestCustomRolesPickerFixes(unittest.IsolatedAsyncioTestCase):
     async def test_rr_group_sends_embed_help_when_no_subcommand(self):
