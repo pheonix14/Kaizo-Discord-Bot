@@ -5,6 +5,7 @@ import random
 import asyncio
 import datetime
 import logging
+from src.bot.interactions import defer_if_needed as _defer_if_interaction
 from src.bot.presence import refresh_bot_status, set_bot_activity
 from src.db import client as db_client
 
@@ -69,11 +70,6 @@ def _build_giveaway_embed(data: dict, embed_config: dict, end_dt: datetime.datet
     if embed_config.get("footer"):
         embed.set_footer(text=embed_config["footer"], icon_url=_safe_http_url(embed_config.get("footer_icon")))
     return embed
-
-async def _defer_if_interaction(ctx: commands.Context, *, ephemeral: bool = False) -> None:
-    if isinstance(getattr(ctx, "interaction", None), discord.Interaction):
-        await ctx.defer(ephemeral=ephemeral)
-
 
 class GiveawayView(discord.ui.View):
     def __init__(self, db_id: str, bot: commands.Bot):

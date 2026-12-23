@@ -150,6 +150,78 @@ class TestSlashCommandsAndPresence(unittest.IsolatedAsyncioTestCase):
         await engine.on_command_error(ctx, commands.CommandNotFound())
         ctx.send.assert_awaited_once()
 
+    async def test_mention_with_extra_spaces_resolves_command(self):
+        from src.bot.engine import KaizoBot
+        from src.bot.cogs.music import MusicCog
+
+        b = KaizoBot()
+        await b.add_cog(MusicCog(b))
+        b._connection.user = MagicMock(id=1584901486205206612)
+
+        for text, expected_cmd in [
+            ("<@1584901486205206612>  music play angel of th morning", "music"),
+            ("<@1584901486205206612>   play angel of th morning", "play"),
+            (". vc setup", "vc"),
+        ]:
+            if expected_cmd == "vc":
+                from src.bot.cogs.temp_vc import TempVCCog
+                await b.add_cog(TempVCCog(b))
+            msg = MagicMock(spec=discord.Message)
+            msg.content = text
+            msg.guild = MagicMock(id=1580095357411663995)
+            msg.author = MagicMock(id=42)
+            with patch("src.bot.engine.db_client.get_guild_settings", return_value={"prefix": "k!, !"}):
+                ctx = await b.get_context(msg)
+            self.assertTrue(ctx.valid, f"Expected valid context for {text!r}, got invoked_with={ctx.invoked_with!r}")
+            self.assertEqual(ctx.command.name, expected_cmd)
+
+    async def test_bare_mention_replies_with_help_hint(self):
+        from src.bot import engine
+
+        msg = MagicMock(spec=discord.Message)
+        msg.author = MagicMock(bot=False)
+        msg.content = "<@1584901486205206612>"
+        msg.guild = MagicMock(id=123)
+        msg.channel = MagicMock()
+        msg.channel.send = AsyncMock()
+
+        with patch.object(type(engine.bot), "user", new=MagicMock(id=1584901486205206612)), patch(
+            "src.bot.engine.db_client.get_guild_settings", return_value={"prefix": "k!, !"}
+        ):
+            await engine.handle_bare_mention(msg)
+
+        msg.channel.send.assert_awaited_once()
+        reply = msg.channel.send.call_args.args[0]
+        self.assertIn("/help", reply)
+
+    async def test_defer_helpers_do_not_double_defer_after_before_invoke(self):
+        from src.bot import engine
+        from src.bot.cogs import automod, giveaways, k4_defence, music
+
+        interaction = MagicMock(spec=discord.Interaction)
+        state = {"done": False}
+
+        async def mock_defer(ephemeral=False):
+            if state["done"]:
+                raise discord.InteractionResponded(interaction)
+            state["done"] = True
+
+        interaction.response = MagicMock()
+        interaction.response.is_done = lambda: state["done"]
+
+        ctx = MagicMock()
+        ctx.interaction = interaction
+        ctx.command = MagicMock(qualified_name="play")
+        ctx.defer = AsyncMock(side_effect=mock_defer)
+
+        await engine.auto_defer_hybrid(ctx)
+        self.assertTrue(state["done"])
+        self.assertEqual(ctx.defer.await_count, 1)
+
+        for mod in (music, automod, k4_defence, giveaways):
+            await mod._defer_if_interaction(ctx)
+        self.assertEqual(ctx.defer.await_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

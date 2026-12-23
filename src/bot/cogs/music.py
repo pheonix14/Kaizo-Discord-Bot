@@ -11,6 +11,7 @@ import tempfile
 import uuid
 import re
 from pathlib import Path
+from src.bot.interactions import defer_if_needed as _defer_if_interaction
 from src.bot.presence import refresh_bot_status, set_bot_activity
 
 def clean_error_message(error):
@@ -54,11 +55,6 @@ def _build_ffmpeg_options(target: str, *, stream: bool = False, filters: str | N
     if before_parts:
         opts["before_options"] = " ".join(before_parts)
     return opts
-
-
-async def _defer_if_interaction(ctx: commands.Context, *, ephemeral: bool = False) -> None:
-    if isinstance(getattr(ctx, "interaction", None), discord.Interaction):
-        await ctx.defer(ephemeral=ephemeral)
 
 
 # --- YTDL Config ---

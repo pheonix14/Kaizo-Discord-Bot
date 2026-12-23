@@ -3,13 +3,10 @@ import discord
 from discord.ext import commands
 from discord import app_commands
 from src.bot.anti_nuke import AntiNukeEngine
+from src.bot.interactions import defer_if_needed as _defer_if_interaction
 from src.db import client as db_client
 from src import config
 
-
-async def _defer_if_interaction(ctx: commands.Context, *, ephemeral: bool = False) -> None:
-    if isinstance(getattr(ctx, "interaction", None), discord.Interaction):
-        await ctx.defer(ephemeral=ephemeral)
 
 class AutomodHelpView(discord.ui.View):
     def __init__(self, author_id: int):

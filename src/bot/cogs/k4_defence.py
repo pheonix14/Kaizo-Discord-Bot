@@ -7,6 +7,7 @@ import asyncio
 import re
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
+from src.bot.interactions import defer_if_needed as _defer_if_interaction
 from src.db import client as db_client
 
 URL_REGEX = re.compile(r"https?://[^\s]+", re.IGNORECASE)
@@ -45,10 +46,6 @@ def _host_matches_whitelist(hostname: str, allowed_domains: List[str]) -> bool:
             return True
     return False
 
-
-async def _defer_if_interaction(ctx: commands.Context, *, ephemeral: bool = False) -> None:
-    if isinstance(getattr(ctx, "interaction", None), discord.Interaction):
-        await ctx.defer(ephemeral=ephemeral)
 
 class K4DefenceCog(commands.Cog, name="K4 Defence"):
     """Advanced anti-spam and anti-raid protection system."""

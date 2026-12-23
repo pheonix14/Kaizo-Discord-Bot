@@ -8,6 +8,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from src import config
+from src.bot.interactions import defer_if_needed
 from src.db import client as db_client
 
 # Configure Logger
@@ -31,20 +32,24 @@ _EPHEMERAL_HYBRID_COMMANDS = frozenset({
 })
 
 
+def _resolve_guild_prefixes(prefix_val) -> list[str]:
+    if isinstance(prefix_val, list):
+        prefixes = [str(p).strip() for p in prefix_val if str(p).strip()]
+    elif isinstance(prefix_val, str):
+        prefixes = [p.strip() for p in prefix_val.split(",") if p.strip()]
+    else:
+        prefixes = ["k!", "!", "."]
+    if prefix_val == "k!, !" and "." not in prefixes:
+        prefixes.append(".")
+    return prefixes or ["k!", "!", "."]
+
+
 async def get_dynamic_prefix(bot, message):
     if not message.guild:
         prefixes = ["k!", "!", ".", "/"]
     else:
         settings = await asyncio.to_thread(db_client.get_guild_settings, message.guild.id)
-        prefix_val = settings.get("prefix", "k!, !")
-        if isinstance(prefix_val, list):
-            prefixes = list(prefix_val)
-        elif isinstance(prefix_val, str):
-            prefixes = [p.strip() for p in prefix_val.split(",") if p.strip()]
-        else:
-            prefixes = ["k!", "!", "."]
-        if prefix_val == "k!, !" and "." not in prefixes:
-            prefixes.append(".")
+        prefixes = _resolve_guild_prefixes(settings.get("prefix", "k!, !"))
     return commands.when_mentioned_or(*prefixes)(bot, message)
 
 
@@ -127,6 +132,7 @@ class KaizoBot(commands.Bot):
             intents=intents,
             application_id=int_or_none(config.DISCORD_APP_ID),
             tree_cls=KaizoCommandTree,
+            strip_after_prefix=True,
         )
         self.help_command = None
         self.maintenance_mode = False
@@ -266,11 +272,31 @@ async def check_command_access(guild_id: int, command_name: str, author: discord
 
 @bot.before_invoke
 async def auto_defer_hybrid(ctx: commands.Context):
-    interaction = getattr(ctx, "interaction", None)
-    if isinstance(interaction, discord.Interaction) and not interaction.response.is_done():
-        qname = ctx.command.qualified_name if getattr(ctx, "command", None) else ""
-        ephemeral = qname in _EPHEMERAL_HYBRID_COMMANDS
-        await ctx.defer(ephemeral=ephemeral)
+    qname = ctx.command.qualified_name if getattr(ctx, "command", None) else ""
+    await defer_if_needed(ctx, ephemeral=qname in _EPHEMERAL_HYBRID_COMMANDS)
+
+
+@bot.listen("on_message")
+async def handle_bare_mention(message: discord.Message) -> None:
+    if getattr(message.author, "bot", False) or not bot.user:
+        return
+    cleaned = (getattr(message, "content", "") or "").strip()
+    if cleaned not in (f"<@{bot.user.id}>", f"<@!{bot.user.id}>"):
+        return
+
+    if message.guild:
+        settings = await asyncio.to_thread(db_client.get_guild_settings, message.guild.id)
+        prefixes = _resolve_guild_prefixes(settings.get("prefix", "k!, !"))
+    else:
+        prefixes = ["k!", "!", "."]
+
+    prefix_hint = ", ".join(f"`{p}`" for p in prefixes)
+    try:
+        await message.channel.send(
+            f"Hi! My prefixes here are {prefix_hint} or {bot.user.mention}. Try `/help` or `/play <song>`!"
+        )
+    except discord.HTTPException:
+        pass
 
 
 @bot.check
@@ -292,11 +318,14 @@ async def global_prefix_check(ctx: commands.Context):
 
 @bot.event
 async def on_command_error(ctx: commands.Context, error: Exception):
+    original = getattr(error, "original", error)
     if isinstance(error, commands.CheckFailure):
         await ctx.send(str(error))
-    elif isinstance(error, commands.MissingPermissions):
+    elif isinstance(error, commands.MissingPermissions) or isinstance(original, commands.MissingPermissions):
         await ctx.send("You do not have permission to use this command.")
-    elif isinstance(error, commands.BotMissingPermissions):
+    elif isinstance(error, commands.BotMissingPermissions) or isinstance(
+        original, (commands.BotMissingPermissions, discord.Forbidden)
+    ):
         await ctx.send("I do not have the required permissions to run that command.")
     elif isinstance(error, commands.MissingRequiredArgument):
         await ctx.send(f"Missing argument. Usage: `{ctx.prefix}{ctx.command.qualified_name} {ctx.command.signature}`")
@@ -308,5 +337,5 @@ async def on_command_error(ctx: commands.Context, error: Exception):
             if content.startswith((f"<@{me.id}>", f"<@!{me.id}>")):
                 await ctx.send("Unknown command. Try `/help`, `/play <song>`, or `k!help`.")
     else:
-        logger.error(f"Command Error: {error}")
+        logger.error("Command Error: %s", original, exc_info=original)
         await ctx.send("An error occurred while executing that command.")
