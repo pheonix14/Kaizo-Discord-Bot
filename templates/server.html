@@ -2865,12 +2865,15 @@
           
           <!-- LIVE PREVIEW CONTAINER (Initially Hidden) -->
           <div id="template-preview-container" style="display:none; background:rgba(0,0,0,0.45); border:1px solid var(--card-border); padding:25px; border-radius:12px; margin-bottom:25px; border-left: 3px solid var(--accent-cyan); transition: all 0.4s ease; box-shadow: 0 10px 40px rgba(0,0,0,0.5);">
-            <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:15px;">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px; margin-bottom:15px;">
               <div>
                 <h4 id="preview-template-title" style="font-family:'Share Tech Mono', monospace; font-size:1.25rem; color:var(--accent-cyan); margin-bottom:5px; text-transform:uppercase; letter-spacing:1px;">◈ Template Preview</h4>
                 <p id="preview-template-desc" style="color:var(--text-secondary); font-size:0.85rem; margin-bottom:0;"></p>
               </div>
-              <button class="btn" style="background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.1); color:rgba(255,255,255,0.7); margin:0; padding:6px 12px; font-size:10px; cursor:pointer;" onclick="closeTemplatePreview()"> Close</button>
+              <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+                <button id="apply-template-top-btn" class="btn btn-primary" style="margin:0; background:var(--accent-cyan) !important; color:black !important; font-weight:bold;">Apply Template Layout</button>
+                <button class="btn" style="background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.1); color:rgba(255,255,255,0.7); margin:0; padding:6px 12px; font-size:10px; cursor:pointer;" onclick="closeTemplatePreview()"> Close</button>
+              </div>
             </div>
             
             <!-- High-Fidelity Discord UI Mockup Container -->
@@ -5049,18 +5052,29 @@
       
       document.getElementById('preview-channels-list').innerHTML = html;
       
-      // Setup the apply button listener
-      const applyBtn = document.getElementById('apply-template-btn');
-      applyBtn.onclick = () => {
-         runServerTemplate(templateId);
-      };
-      
-      // Show preview container
+      // Setup both top & bottom apply button listeners and highlight active template button
+      document.querySelectorAll('.tmpl-btn').forEach(btn => {
+        const isMatch = (btn.getAttribute('onclick') || '').includes(`'${templateId}'`);
+        btn.style.outline = isMatch ? '2px solid var(--accent-cyan)' : 'none';
+        btn.style.outlineOffset = isMatch ? '2px' : '0px';
+      });
+      ['apply-template-top-btn', 'apply-template-btn'].forEach(btnId => {
+        const btnEl = document.getElementById(btnId);
+        if (btnEl) {
+          btnEl.onclick = () => runServerTemplate(templateId);
+        }
+      });
+
+      const resultsEl = document.getElementById('template-results');
+      if (resultsEl) {
+        resultsEl.innerHTML = '';
+        resultsEl.style.color = 'var(--c1)';
+      }
+
+      // Show preview container immediately centered with Apply button visible
       const previewContainer = document.getElementById('template-preview-container');
       previewContainer.style.display = 'block';
-      
-      // Smooth scroll to preview container
-      previewContainer.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      previewContainer.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
 
     function closeTemplatePreview() {
