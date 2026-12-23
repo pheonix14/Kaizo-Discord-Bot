@@ -32,24 +32,36 @@ _EPHEMERAL_HYBRID_COMMANDS = frozenset({
 })
 
 
-def _resolve_guild_prefixes(prefix_val) -> list[str]:
+def _resolve_guild_prefixes(prefix_val, raw_content: str = "") -> list[str]:
     if isinstance(prefix_val, list):
         prefixes = [str(p).strip() for p in prefix_val if str(p).strip()]
     elif isinstance(prefix_val, str):
         prefixes = [p.strip() for p in prefix_val.split(",") if p.strip()]
     else:
         prefixes = ["k!", "!", "."]
-    if prefix_val == "k!, !" and "." not in prefixes:
-        prefixes.append(".")
-    return prefixes or ["k!", "!", "."]
+    if prefix_val == "k!, !":
+        for default_prefix in (".", "kai "):
+            if default_prefix not in prefixes:
+                prefixes.append(default_prefix)
+    if raw_content:
+        lowered = raw_content.lower()
+        for candidate in list(prefixes):
+            if lowered.startswith(candidate.lower()):
+                matched_case = raw_content[: len(candidate)]
+                if matched_case not in prefixes:
+                    prefixes.append(matched_case)
+    return prefixes or ["k!", "!", ".", "kai "]
 
 
 async def get_dynamic_prefix(bot, message):
+    raw_content = getattr(message, "content", "") or ""
     if not message.guild:
-        prefixes = ["k!", "!", ".", "/"]
+        prefixes = _resolve_guild_prefixes("k!, !", raw_content=raw_content)
+        if "/" not in prefixes:
+            prefixes.append("/")
     else:
         settings = await asyncio.to_thread(db_client.get_guild_settings, message.guild.id)
-        prefixes = _resolve_guild_prefixes(settings.get("prefix", "k!, !"))
+        prefixes = _resolve_guild_prefixes(settings.get("prefix", "k!, !"), raw_content=raw_content)
     return commands.when_mentioned_or(*prefixes)(bot, message)
 
 
@@ -133,6 +145,7 @@ class KaizoBot(commands.Bot):
             application_id=int_or_none(config.DISCORD_APP_ID),
             tree_cls=KaizoCommandTree,
             strip_after_prefix=True,
+            case_insensitive=True,
         )
         self.help_command = None
         self.maintenance_mode = False
@@ -288,9 +301,9 @@ async def handle_bare_mention(message: discord.Message) -> None:
         settings = await asyncio.to_thread(db_client.get_guild_settings, message.guild.id)
         prefixes = _resolve_guild_prefixes(settings.get("prefix", "k!, !"))
     else:
-        prefixes = ["k!", "!", "."]
+        prefixes = ["k!", "!", ".", "kai "]
 
-    prefix_hint = ", ".join(f"`{p}`" for p in prefixes)
+    prefix_hint = ", ".join(f"`{p.strip()}`" for p in prefixes if p.strip())
     try:
         await message.channel.send(
             f"Hi! My prefixes here are {prefix_hint} or {bot.user.mention}. Try `/help` or `/play <song>`!"

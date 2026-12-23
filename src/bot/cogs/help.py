@@ -1,6 +1,7 @@
 import discord
 from discord.ext import commands
 from discord import app_commands
+import math
 import psutil
 import platform
 import time
@@ -110,11 +111,15 @@ class HelpCog(commands.Cog, name="Help"):
         d, h = divmod(h, 24)
         uptime_str = f"{d}d {h}h {m}m"
         
+        latency = self.bot.latency
+        ping_text = f"{round(latency * 1000)}ms" if isinstance(latency, (int, float)) and math.isfinite(latency) else "N/A"
+        total_users = sum((g.member_count or 0) for g in self.bot.guilds)
+
         embed = discord.Embed(title="Bot Statistics", color=0x3498DB)
         embed.add_field(name="Bot Uptime", value=uptime_str, inline=True)
-        embed.add_field(name="Ping", value=f"{round(self.bot.latency * 1000)}ms", inline=True)
+        embed.add_field(name="Ping", value=ping_text, inline=True)
         embed.add_field(name="Servers", value=f"{len(self.bot.guilds):,}", inline=True)
-        embed.add_field(name="Users", value=f"{sum(g.member_count for g in self.bot.guilds):,}", inline=True)
+        embed.add_field(name="Users", value=f"{total_users:,}", inline=True)
         embed.add_field(name="RAM Usage", value=f"{mem.percent}% ({mem.used // 1048576}MB)", inline=True)
         embed.add_field(name="CPU Usage", value=f"{cpu}%", inline=True)
         embed.add_field(name="Python", value=platform.python_version(), inline=True)

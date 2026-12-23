@@ -222,6 +222,58 @@ class TestSlashCommandsAndPresence(unittest.IsolatedAsyncioTestCase):
             await mod._defer_if_interaction(ctx)
         self.assertEqual(ctx.defer.await_count, 1)
 
+    async def test_kai_and_case_insensitive_text_commands_resolve(self):
+        from src.bot.engine import KaizoBot
+        from src.bot.cogs.help import HelpCog
+        from src.bot.cogs.music import MusicCog
+
+        b = KaizoBot()
+        await b.add_cog(HelpCog(b))
+        await b.add_cog(MusicCog(b))
+        b._connection.user = MagicMock(id=1584901486205206612)
+
+        for text, expected_cmd in [
+            ("kai help", "help"),
+            ("Kai help", "help"),
+            ("K!Help", "help"),
+            ("kai play angel of th morning", "play"),
+            ("<@1584901486205206612> Music play angel of th morning", "music"),
+        ]:
+            msg = MagicMock(spec=discord.Message)
+            msg.content = text
+            msg.guild = MagicMock(id=1580095357411663995)
+            msg.author = MagicMock(id=42)
+            with patch("src.bot.engine.db_client.get_guild_settings", return_value={"prefix": "k!, !"}):
+                ctx = await b.get_context(msg)
+            self.assertTrue(ctx.valid, f"Expected valid context for {text!r}, got prefix={ctx.prefix!r} invoked_with={ctx.invoked_with!r}")
+            self.assertEqual(ctx.command.name, expected_cmd)
+
+        # Normal English starting with "kai " should not match a command
+        chat_msg = MagicMock(spec=discord.Message)
+        chat_msg.content = "kai is awesome"
+        chat_msg.guild = MagicMock(id=1580095357411663995)
+        chat_msg.author = MagicMock(id=42)
+        with patch("src.bot.engine.db_client.get_guild_settings", return_value={"prefix": "k!, !"}):
+            chat_ctx = await b.get_context(chat_msg)
+        self.assertFalse(chat_ctx.valid)
+
+    async def test_botinfo_handles_nan_latency_and_none_member_count(self):
+        from src.bot.cogs.help import HelpCog
+
+        fake_bot = MagicMock()
+        fake_bot.latency = float("nan")
+        fake_bot.guilds = [MagicMock(member_count=None)]
+        fake_bot.user = MagicMock(display_avatar=MagicMock(url="https://example.com/a.png"))
+        cog = HelpCog(fake_bot)
+
+        ctx = MagicMock()
+        ctx.send = AsyncMock()
+        await cog.botinfo.callback(cog, ctx)
+        ctx.send.assert_awaited_once()
+        embed = ctx.send.call_args.kwargs["embed"]
+        ping_field = next(f for f in embed.fields if f.name == "Ping")
+        self.assertEqual(ping_field.value, "N/A")
+
 
 if __name__ == "__main__":
     unittest.main()
