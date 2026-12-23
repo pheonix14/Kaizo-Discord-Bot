@@ -78,8 +78,7 @@ def run_web():
     host = config.HOST
     port = config.PORT
     logger.info(f"Starting Flask Dashboard on http://{host}:{port}")
-    # Flask's built‑in server is sufficient for development; for production consider a WSGI server.
-    flask_app.run(host=host, port=port, debug=False)
+    flask_app.run(host=host, port=port, debug=False, use_reloader=False, threaded=True)
 
 
 async def run_bot():

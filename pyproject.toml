@@ -1,13 +1,14 @@
 [project]
 name = "kaizo-discord-bot"
-version = "1.0.0"
+version = "1.0.1"
 description = "Kaizo Discord Bot - Advanced Modular Discord Bot & Dashboard"
 authors = [{ name = "pheonix14" }]
 license = { text = "MIT" }
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "discord-py>=2.3.0",
+    "discord-py>=2.7.0",
+    "davey",
     "flask>=2.3.0",
     "supabase>=2.3.0",
     "python-dotenv>=1.0.0",

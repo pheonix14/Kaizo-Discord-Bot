@@ -943,6 +943,20 @@ def api_guild_settings(guild_id):
         existing["music"].update(music_data)
         payload["warn_thresholds"] = existing
 
+    automod_keys = [
+        "antilink_enabled", "antilink_whitelist", "antilink_exempt_roles",
+        "antispam_enabled", "antispam_threshold", "antispam_action",
+        "badwords_enabled", "badwords_list",
+        "caps_enabled", "caps_percent",
+    ]
+    automod_data = {k: payload.pop(k) for k in automod_keys if k in payload}
+    if automod_data or (category and category.startswith("automod_")):
+        existing = payload.get("warn_thresholds") if isinstance(payload.get("warn_thresholds"), dict) else _read_warn_thresholds(guild_id)
+        if not isinstance(existing.get("automod"), dict):
+            existing["automod"] = {}
+        existing["automod"].update(automod_data)
+        payload["warn_thresholds"] = existing
+
     for key in ["level_roles", "level_permissions", "automod_rules", "admin_roles", "mod_roles"]:
         if key in payload and isinstance(payload[key], str):
             try:

@@ -1,5 +1,6 @@
 import logging
 import os
+from pathlib import Path
 import discord
 import asyncio
 from discord.ext import commands
@@ -39,6 +40,13 @@ class KaizoBot(commands.Bot):
         self.global_blacklist = []
         
     async def setup_hook(self):
+        cookies_file = os.getenv("YOUTUBE_COOKIES_FILE")
+        if cookies_file:
+            if Path(cookies_file).expanduser().is_file():
+                logger.info("YouTube cookies file configured; anonymous download will also be attempted.")
+            else:
+                logger.warning("YOUTUBE_COOKIES_FILE points to a missing file; continuing with anonymous download.")
+
         cogs_dir = os.path.join(os.path.dirname(__file__), 'cogs')
         
         # Ensure cogs directory exists

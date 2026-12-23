@@ -5,29 +5,71 @@ import time
 import hashlib
 import asyncio
 import re
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 from src.db import client as db_client
 
-URL_REGEX = re.compile(r"https?://[^\s]+")
-INVITE_REGEX = re.compile(r"(discord\.gg/|discord\.com/invite/)[^\s]+")
+URL_REGEX = re.compile(r"https?://[^\s]+", re.IGNORECASE)
+INVITE_REGEX = re.compile(r"(?:discord\.gg/|discord\.com/invite/|discordapp\.com/invite/)[^\s]+", re.IGNORECASE)
+
+
+def _safe_int_id(value) -> Optional[int]:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned)
+    except ValueError:
+        return None
+
+
+def _parse_csv_items(raw) -> List[str]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    return [item.strip() for item in str(raw).split(",") if item.strip()]
+
+
+def _host_matches_whitelist(hostname: str, allowed_domains: List[str]) -> bool:
+    host = hostname.lower().strip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    for domain in allowed_domains:
+        dom = domain.lower().strip().lstrip(".").removeprefix("www.")
+        if not dom:
+            continue
+        if host == dom or host.endswith("." + dom):
+            return True
+    return False
+
+
+async def _defer_if_interaction(ctx: commands.Context, *, ephemeral: bool = False) -> None:
+    if isinstance(getattr(ctx, "interaction", None), discord.Interaction):
+        await ctx.defer(ephemeral=ephemeral)
 
 class K4DefenceCog(commands.Cog, name="K4 Defence"):
     """Advanced anti-spam and anti-raid protection system."""
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        # user_id -> list of message records: (channel_id, timestamp, content_hash)
+        # (guild_id:user_id) -> list of message records: (channel_id, timestamp, content_hash)
         self.message_cache: Dict[str, List[Tuple[str, float, str]]] = {}
-        # user_id -> list of message IDs for rapid deletion
+        # (guild_id:user_id) -> list of message objects for rapid deletion
         self.message_objects: Dict[str, List[discord.Message]] = {}
         
         # custom AutoMod rate caches
-        # guild_id -> user_id -> list of records: {"timestamp": float, "attachments": int, "mentions": int, "channel_id": str}
+        # guild_id -> user_id -> list of records
         self.spam_cache: Dict[str, Dict[str, List[dict]]] = {}
-        # user_id -> list of message objects for deletion
+        # (guild_id:user_id) -> list of message objects for deletion
         self.custom_message_objects: Dict[str, List[discord.Message]] = {}
+        # (guild_id:user_id) -> timestamps and messages for Dashboard Anti-Spam
+        self.antispam_cache: Dict[str, List[float]] = {}
+        self.antispam_objects: Dict[str, List[discord.Message]] = {}
         
-        # user_id -> timestamp when muted (grace period to avoid double trigger)
+        # (guild_id:user_id) -> timestamp when muted (grace period to avoid double trigger)
         self.mute_grace_cache: Dict[str, float] = {}
 
     def get_content_hash(self, message: discord.Message) -> str:
@@ -36,43 +78,72 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
         attachments = "".join([a.url for a in message.attachments])
         return hashlib.md5((content + attachments).encode('utf-8')).hexdigest()
 
+    async def _delete_messages_safe(self, messages: List[discord.Message]) -> None:
+        for msg in messages:
+            try:
+                await msg.delete()
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                pass
+
+    async def _send_modlog_embed(self, guild: discord.Guild, settings: dict, embed: discord.Embed) -> None:
+        modlog_id = _safe_int_id(settings.get("mod_log_channel") or settings.get("log_channel_id"))
+        if modlog_id is None:
+            return
+        modlog = guild.get_channel(modlog_id)
+        if modlog is None:
+            return
+        try:
+            await modlog.send(embed=embed)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
     async def punish_user(self, member: discord.Member, guild: discord.Guild, reason: str):
         """Mutes the user permanently and logs to modlog."""
-        # Register in mute grace cache to avoid duplicate actions
-        self.mute_grace_cache[str(member.id)] = time.time()
+        cache_key = f"{guild.id}:{member.id}"
+        self.mute_grace_cache[cache_key] = time.time()
 
         settings = await asyncio.to_thread(db_client.get_guild_settings, str(guild.id))
-        mute_role_id = settings.get("mute_role")
+        mute_role_id = _safe_int_id(settings.get("mute_role"))
+        muted = False
         
         # 1. Assign Mute Role
-        if mute_role_id:
-            role = guild.get_role(int(mute_role_id))
+        if mute_role_id is not None:
+            role = guild.get_role(mute_role_id)
             if role:
                 try:
                     await member.add_roles(role, reason=f"K4 Defence triggered: {reason}")
-                except discord.Forbidden:
+                    muted = True
+                except (discord.Forbidden, discord.HTTPException):
                     pass
         
+        action_label = "Muted" if muted else "Flagged (No mute role configured)"
         # 2. Log to Mod Log
-        modlog_id = settings.get("mod_log_channel")
-        if modlog_id:
-            modlog = guild.get_channel(int(modlog_id))
-            if modlog:
-                embed = discord.Embed(
-                    title="[K4 Defence] Triggered",
-                    description=f"**User:** {member.mention} ({member.id})\n**Action:** Muted\n**Reason:** {reason}\n*User must open a ticket to appeal.*",
-                    color=discord.Color.red(),
-                    timestamp=discord.utils.utcnow()
-                )
-                try:
-                    await modlog.send(embed=embed)
-                except discord.Forbidden:
-                    pass
+        await self._send_modlog_embed(
+            guild,
+            settings,
+            discord.Embed(
+                title="[K4 Defence] Triggered",
+                description=f"**User:** {member.mention} ({member.id})\n**Action:** {action_label}\n**Reason:** {reason}\n*User must open a ticket to appeal.*",
+                color=discord.Color.red(),
+                timestamp=discord.utils.utcnow(),
+            ),
+        )
                     
         # 3. Log to DB Protection Logs
-        await asyncio.to_thread(db_client.log_protection_event, str(guild.id), "k4_defence", str(self.bot.user.id), "System", "Muted", f"Target: {member.id}. Reason: {reason}")
+        bot_id = str(self.bot.user.id) if self.bot.user else "0"
+        await asyncio.to_thread(db_client.log_protection_event, str(guild.id), "k4_defence", bot_id, "System", action_label, f"Target: {member.id}. Reason: {reason}")
 
-    async def execute_automod_action(self, member: discord.Member, guild: discord.Guild, channel: discord.TextChannel, action: str, reason: str, user_id: str):
+    async def execute_automod_action(
+        self,
+        member: discord.Member,
+        guild: discord.Guild,
+        channel: discord.TextChannel,
+        action: str,
+        reason: str,
+        user_id: str,
+        cache_key: Optional[str] = None,
+        messages_to_delete: Optional[List[discord.Message]] = None,
+    ):
         """Execute action for custom AutoMod rule trigger."""
         # Force mute-only: downgrade ban/kick actions
         if action in ["ban", "kick"]:
@@ -80,35 +151,31 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
             reason = f"{reason} (Downgraded to mute)"
 
         settings = await asyncio.to_thread(db_client.get_guild_settings, str(guild.id))
-        mute_role_id = settings.get("mute_role")
-        modlog_id = settings.get("mod_log_channel")
+        mute_role_id = _safe_int_id(settings.get("mute_role"))
+        lookup_key = cache_key or f"{guild.id}:{user_id}"
         
         # 1. Delete matching messages from the last 60 seconds (spam messages)
-        if user_id in self.custom_message_objects:
-            for msg in self.custom_message_objects[user_id]:
-                try:
-                    await msg.delete()
-                except discord.NotFound:
-                    pass
-                except discord.Forbidden:
-                    pass
+        if messages_to_delete is not None:
+            await self._delete_messages_safe(messages_to_delete)
+        elif lookup_key in self.custom_message_objects:
+            await self._delete_messages_safe(self.custom_message_objects.pop(lookup_key, []))
+        elif user_id in self.custom_message_objects:
+            await self._delete_messages_safe(self.custom_message_objects.pop(user_id, []))
         
         # 2. Perform Action
         action_name = "None"
         if action == "mute":
             action_name = "Muted permanently"
-            # Register in mute grace cache to avoid duplicate actions
-            self.mute_grace_cache[str(member.id)] = time.time()
-            if mute_role_id:
-                role = guild.get_role(int(mute_role_id))
+            self.mute_grace_cache[lookup_key] = time.time()
+            if mute_role_id is not None:
+                role = guild.get_role(mute_role_id)
                 if role:
                     try:
                         await member.add_roles(role, reason=f"AutoMod triggered: {reason}")
-                    except discord.Forbidden:
+                    except (discord.Forbidden, discord.HTTPException):
                         pass
         elif action == "warn":
             action_name = "Warned"
-            # Send warning message/embed to channel
             embed = discord.Embed(
                 title="[Warning]",
                 description=f"{member.mention}, please stop. **Reason:** {reason}",
@@ -116,46 +183,153 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
             )
             try:
                 await channel.send(embed=embed, delete_after=10)
-            except discord.Forbidden:
+            except (discord.Forbidden, discord.HTTPException):
                 pass
         elif action == "kick":
             action_name = "Kicked"
             try:
                 await member.kick(reason=f"AutoMod triggered: {reason}")
-            except discord.Forbidden:
+            except (discord.Forbidden, discord.HTTPException):
                 pass
         elif action == "ban":
             action_name = "Banned"
             try:
                 await member.ban(reason=f"AutoMod triggered: {reason}")
-            except discord.Forbidden:
+            except (discord.Forbidden, discord.HTTPException):
                 pass
                 
         # 3. Log to Mod Log channel
-        if modlog_id:
-            modlog = guild.get_channel(int(modlog_id))
-            if modlog:
-                embed = discord.Embed(
-                    title="[AutoMod] Rule Triggered",
-                    description=f"**User:** {member.mention} ({member.id})\n**Action Taken:** {action_name}\n**Reason:** {reason}",
-                    color=discord.Color.red() if action in ["ban", "kick", "mute"] else discord.Color.orange(),
-                    timestamp=discord.utils.utcnow()
-                )
-                try:
-                    await modlog.send(embed=embed)
-                except discord.Forbidden:
-                    pass
+        await self._send_modlog_embed(
+            guild,
+            settings,
+            discord.Embed(
+                title="[AutoMod] Rule Triggered",
+                description=f"**User:** {member.mention} ({member.id})\n**Action Taken:** {action_name}\n**Reason:** {reason}",
+                color=discord.Color.red() if action in ["ban", "kick", "mute"] else discord.Color.orange(),
+                timestamp=discord.utils.utcnow(),
+            ),
+        )
                     
         # 4. Log to DB Protection Logs
+        bot_id = str(self.bot.user.id) if self.bot.user else "0"
         await asyncio.to_thread(
             db_client.log_protection_event,
             str(guild.id),
             "automod",
-            str(self.bot.user.id),
+            bot_id,
             "System AutoMod",
             action_name,
             f"Target: {member.id}. Reason: {reason}"
         )
+
+    def _is_link_violation(self, content: str, settings: dict, member: discord.Member) -> bool:
+        exempt_roles = set(_parse_csv_items(settings.get("antilink_exempt_roles")))
+        if exempt_roles and any(str(r.id) in exempt_roles for r in getattr(member, "roles", [])):
+            return False
+
+        whitelist = _parse_csv_items(settings.get("antilink_whitelist"))
+        if INVITE_REGEX.search(content):
+            if not _host_matches_whitelist("discord.gg", whitelist) and not _host_matches_whitelist("discord.com", whitelist):
+                return True
+
+        for raw_url in URL_REGEX.findall(content):
+            parsed = urlparse(raw_url)
+            host = parsed.hostname or ""
+            if not host or not _host_matches_whitelist(host, whitelist):
+                return True
+        return False
+
+    async def _delete_and_warn(self, message: discord.Message, settings: dict, title: str, reason: str) -> None:
+        await self._delete_messages_safe([message])
+        guild_id = str(message.guild.id)
+        user_id = str(message.author.id)
+        bot_id = str(self.bot.user.id) if self.bot.user else "0"
+        await asyncio.to_thread(
+            db_client.log_protection_event,
+            guild_id,
+            "automod",
+            bot_id,
+            "System AutoMod",
+            "Message Deleted",
+            f"Target: {user_id}. Reason: {reason}",
+        )
+        try:
+            await message.channel.send(
+                embed=discord.Embed(
+                    title=title,
+                    description=f"{message.author.mention}, your message was removed.\n**Reason:** {reason}",
+                    color=discord.Color.orange(),
+                ),
+                delete_after=8,
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+        await self._send_modlog_embed(
+            message.guild,
+            settings,
+            discord.Embed(
+                title=title,
+                description=f"**User:** {message.author.mention} ({user_id})\n**Action:** Message Deleted\n**Reason:** {reason}",
+                color=discord.Color.orange(),
+                timestamp=discord.utils.utcnow(),
+            ),
+        )
+
+    async def _evaluate_dashboard_automod(self, message: discord.Message, settings: dict, cache_key: str, current_time: float) -> bool:
+        content = message.content or ""
+
+        if settings.get("antilink_enabled") and content and self._is_link_violation(content, settings, message.author):
+            await self._delete_and_warn(message, settings, "[AutoMod] Anti-Link", "Unauthorized external link or invite")
+            return True
+
+        if settings.get("badwords_enabled") and content:
+            words = _parse_csv_items(settings.get("badwords_list"))
+            lowered = content.lower()
+            for word in words:
+                pattern = r"\b" + re.escape(word.lower()) + r"\b" if word.isalnum() else re.escape(word.lower())
+                if re.search(pattern, lowered):
+                    await self._delete_and_warn(message, settings, "[AutoMod] Bad Words Filter", "Blocked word detected")
+                    return True
+
+        if settings.get("caps_enabled") and content:
+            letters = [ch for ch in content if ch.isalpha()]
+            if len(letters) >= 8:
+                upper = sum(1 for ch in letters if ch.isupper())
+                pct = (upper / len(letters)) * 100.0
+                max_pct = max(1.0, min(100.0, float(settings.get("caps_percent") or 70)))
+                if pct >= max_pct:
+                    await self._delete_and_warn(
+                        message, settings, "[AutoMod] Anti-Caps", f"Excessive uppercase ({pct:.0f}% >= {max_pct:.0f}%)"
+                    )
+                    return True
+
+        if settings.get("antispam_enabled"):
+            threshold = max(1, int(settings.get("antispam_threshold") or 5))
+            action = str(settings.get("antispam_action") or "warn").lower()
+            recent = [ts for ts in self.antispam_cache.get(cache_key, []) if ts >= current_time - 1.0]
+            recent.append(current_time)
+            self.antispam_cache[cache_key] = recent
+
+            msgs = [m for m in self.antispam_objects.get(cache_key, []) if m.created_at.timestamp() >= current_time - 2.0]
+            msgs.append(message)
+            self.antispam_objects[cache_key] = msgs
+
+            if len(recent) >= threshold:
+                self.antispam_cache[cache_key] = []
+                to_delete = self.antispam_objects.pop(cache_key, [])
+                await self.execute_automod_action(
+                    message.author,
+                    message.guild,
+                    message.channel,
+                    action,
+                    f"Anti-Spam ({len(recent)} messages within 1s, threshold: {threshold})",
+                    str(message.author.id),
+                    cache_key=cache_key,
+                    messages_to_delete=to_delete,
+                )
+                return True
+
+        return False
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -164,15 +338,16 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
 
         guild_id = str(message.guild.id)
         user_id = str(message.author.id)
+        cache_key = f"{guild_id}:{user_id}"
         current_time = time.time()
 
         # 0. Check mute grace period
-        if user_id in self.mute_grace_cache:
-            if current_time - self.mute_grace_cache[user_id] < 30.0:
+        if cache_key in self.mute_grace_cache:
+            if current_time - self.mute_grace_cache[cache_key] < 30.0:
                 # Still in grace period, ignore
                 return
             else:
-                self.mute_grace_cache.pop(user_id, None)
+                self.mute_grace_cache.pop(cache_key, None)
 
         # 0.1 Check Whitelist Protection (owner, admins, mods, whitelisted users are immune)
         is_whitelisted = False
@@ -196,6 +371,10 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
             return
 
         settings = await asyncio.to_thread(db_client.get_guild_settings, guild_id)
+
+        # 0.5 Evaluate Dashboard AutoMod settings (Anti-Link, Bad Words, Anti-Caps, Anti-Spam)
+        if await self._evaluate_dashboard_automod(message, settings, cache_key, current_time):
+            return
         
         # 1. Evaluate custom AutoMod rules (Creator Studio)
         automod_rules = settings.get("automod_rules", {})
@@ -204,8 +383,8 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
                 self.spam_cache[guild_id] = {}
             if user_id not in self.spam_cache[guild_id]:
                 self.spam_cache[guild_id][user_id] = []
-            if user_id not in self.custom_message_objects:
-                self.custom_message_objects[user_id] = []
+            if cache_key not in self.custom_message_objects:
+                self.custom_message_objects[cache_key] = []
                 
             attachment_count = len(message.attachments)
             mention_count = len(message.mentions) + len(message.role_mentions) + (1 if message.mention_everyone else 0)
@@ -231,11 +410,11 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
                 "hash": content_hash,
                 "channel_id": str(message.channel.id)
             })
-            self.custom_message_objects[user_id].append(message)
+            self.custom_message_objects[cache_key].append(message)
             
             # Prune cache older than 60 seconds
             self.spam_cache[guild_id][user_id] = [m for m in self.spam_cache[guild_id][user_id] if m["timestamp"] >= current_time - 60.0]
-            self.custom_message_objects[user_id] = [msg for msg in self.custom_message_objects[user_id] if msg.created_at.timestamp() >= current_time - 60.0]
+            self.custom_message_objects[cache_key] = [msg for msg in self.custom_message_objects[cache_key] if msg.created_at.timestamp() >= current_time - 60.0]
             
             recent_activities = self.spam_cache[guild_id][user_id]
             
@@ -296,9 +475,9 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
                             reason = f"Duplicate content flood ({max_dup} identical messages in {seconds}s)"
                         
                 if triggered:
-                    await self.execute_automod_action(message.author, message.guild, message.channel, action, reason, user_id)
+                    await self.execute_automod_action(message.author, message.guild, message.channel, action, reason, user_id, cache_key=cache_key)
                     self.spam_cache[guild_id][user_id] = []
-                    self.custom_message_objects[user_id] = []
+                    self.custom_message_objects[cache_key] = []
                     return
 
         # 2. Standard K4 Defence checks
@@ -307,21 +486,21 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
 
         content_hash = self.get_content_hash(message)
 
-        # Initialize cache for user
-        if user_id not in self.message_cache:
-            self.message_cache[user_id] = []
-            self.message_objects[user_id] = []
+        # Initialize cache for user within this guild
+        if cache_key not in self.message_cache:
+            self.message_cache[cache_key] = []
+            self.message_objects[cache_key] = []
 
         # Add current message
-        self.message_cache[user_id].append((str(message.channel.id), current_time, content_hash))
-        self.message_objects[user_id].append(message)
+        self.message_cache[cache_key].append((str(message.channel.id), current_time, content_hash))
+        self.message_objects[cache_key].append(message)
 
         # Clean up cache older than 15 seconds
         cutoff = current_time - 15.0
-        self.message_cache[user_id] = [m for m in self.message_cache[user_id] if m[1] >= cutoff]
-        self.message_objects[user_id] = [m for m in self.message_objects[user_id] if m.created_at.timestamp() >= cutoff]
+        self.message_cache[cache_key] = [m for m in self.message_cache[cache_key] if m[1] >= cutoff]
+        self.message_objects[cache_key] = [m for m in self.message_objects[cache_key] if m.created_at.timestamp() >= cutoff]
 
-        recent_messages = self.message_cache[user_id]
+        recent_messages = self.message_cache[cache_key]
 
         triggered = False
         reason = ""
@@ -365,7 +544,7 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
         # NEW RULE 6: Link flood (4+ URLs in 8s)
         if not triggered:
             link_cutoff = current_time - 8.0
-            recent_msgs_8s = [m for m in self.message_objects[user_id] if m.created_at.timestamp() >= link_cutoff]
+            recent_msgs_8s = [m for m in self.message_objects[cache_key] if m.created_at.timestamp() >= link_cutoff]
             total_urls = sum(len(URL_REGEX.findall(msg.content or "")) for msg in recent_msgs_8s)
             if total_urls >= 4:
                 triggered = True
@@ -374,7 +553,7 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
         # NEW RULE 7: Invite link spam (2+ Discord invite links in 10s)
         if not triggered:
             invite_cutoff = current_time - 10.0
-            recent_msgs_10s = [m for m in self.message_objects[user_id] if m.created_at.timestamp() >= invite_cutoff]
+            recent_msgs_10s = [m for m in self.message_objects[cache_key] if m.created_at.timestamp() >= invite_cutoff]
             total_invites = sum(len(INVITE_REGEX.findall(msg.content or "")) for msg in recent_msgs_10s)
             if total_invites >= 2:
                 triggered = True
@@ -389,22 +568,17 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
                     pattern = r"\b" + re.escape(word) + r"\b"
                     if re.search(pattern, content_lower):
                         # Triggered Rule 8!
-                        # Delete the last message (this message)
-                        try:
-                            await message.delete()
-                        except discord.NotFound:
-                            pass
-                        except discord.Forbidden:
-                            pass
+                        await self._delete_messages_safe([message])
                         
                         reason = f"Banned word detected: '{word}'"
                         
                         # Store in Supabase
+                        bot_id = str(self.bot.user.id) if self.bot.user else "0"
                         await asyncio.to_thread(
                             db_client.log_protection_event,
                             guild_id,
                             "k4_defence",
-                            str(self.bot.user.id),
+                            bot_id,
                             "System",
                             "Message Deleted",
                             f"Target: {user_id}. Reason: {reason}"
@@ -419,30 +593,26 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
                         )
                         try:
                             await message.channel.send(embed=embed, delete_after=10)
-                        except discord.Forbidden:
+                        except (discord.Forbidden, discord.HTTPException):
                             pass
                             
                         # Log to mod log channel if configured
-                        modlog_id = settings.get("mod_log_channel")
-                        if modlog_id:
-                            modlog = message.guild.get_channel(int(modlog_id))
-                            if modlog:
-                                embed_log = discord.Embed(
-                                    title="[K4 Defence] Banned Word Filter Triggered",
-                                    description=f"**User:** {message.author.mention} ({message.author.id})\n**Action:** Message Deleted\n**Reason:** {reason}\n**Message Content:** {message.content}",
-                                    color=discord.Color.orange(),
-                                    timestamp=discord.utils.utcnow()
-                                )
-                                try:
-                                    await modlog.send(embed=embed_log)
-                                except discord.Forbidden:
-                                    pass
+                        await self._send_modlog_embed(
+                            message.guild,
+                            settings,
+                            discord.Embed(
+                                title="[K4 Defence] Banned Word Filter Triggered",
+                                description=f"**User:** {message.author.mention} ({message.author.id})\n**Action:** Message Deleted\n**Reason:** {reason}\n**Message Content:** {message.content}",
+                                color=discord.Color.orange(),
+                                timestamp=discord.utils.utcnow(),
+                            ),
+                        )
 
                         # Remove this message from the cache so it doesn't skew other rule evaluations
-                        if self.message_cache.get(user_id):
-                            self.message_cache[user_id].pop()
-                        if self.message_objects.get(user_id):
-                            self.message_objects[user_id].pop()
+                        if self.message_cache.get(cache_key):
+                            self.message_cache[cache_key].pop()
+                        if self.message_objects.get(cache_key):
+                            self.message_objects[cache_key].pop()
                         return
 
         if triggered:
@@ -450,17 +620,11 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
             await self.punish_user(message.author, message.guild, reason)
             
             # 2. Delete all flagged messages
-            for msg in self.message_objects[user_id]:
-                try:
-                    await msg.delete()
-                except discord.NotFound:
-                    pass # Already deleted
-                except discord.Forbidden:
-                    pass
+            await self._delete_messages_safe(self.message_objects.get(cache_key, []))
             
             # 3. Clear cache for this user so we don't double-trigger
-            self.message_cache[user_id] = []
-            self.message_objects[user_id] = []
+            self.message_cache[cache_key] = []
+            self.message_objects[cache_key] = []
 
     # ── Commands ─────────────────────────────────────────────────────────────
 
@@ -468,30 +632,40 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
     @commands.has_permissions(administrator=True)
     async def k4defence(self, ctx: commands.Context):
         if ctx.invoked_subcommand is None:
-            await ctx.send_help(ctx.command)
+            embed = discord.Embed(
+                title="[SHIELD] K4 Defence Commands",
+                description="Manage the K4 Defence anti-spam and anti-raid engine.",
+                color=0x3B82F6,
+            )
+            embed.add_field(name="• k4defence enable", value="Enable K4 Defence in this server.", inline=False)
+            embed.add_field(name="• k4defence disable", value="Disable K4 Defence in this server.", inline=False)
+            embed.add_field(name="• k4defence status", value="View current K4 Defence status and mute role.", inline=False)
+            await ctx.send(embed=embed)
 
     @k4defence.command(name="enable", description="Enable K4 Defence system.")
     @commands.has_permissions(administrator=True)
     async def enable(self, ctx: commands.Context):
-        # We need to gracefully handle if the DB column isn't added yet
-        try:
-            await asyncio.to_thread(db_client.update_guild_settings, ctx.guild.id, {"k4_defence_enabled": True})
+        await _defer_if_interaction(ctx)
+        res = await asyncio.to_thread(db_client.update_guild_settings, ctx.guild.id, {"k4_defence_enabled": True})
+        if res:
             await ctx.send(embed=discord.Embed(description="[OK] **K4 Defence has been ENABLED.**", color=discord.Color.green()))
-        except Exception as e:
+        else:
             await ctx.send(embed=discord.Embed(description="[Warning] Database error. Ensure `k4_defence_enabled` column exists in Supabase.", color=discord.Color.red()))
  
     @k4defence.command(name="disable", description="Disable K4 Defence system.")
     @commands.has_permissions(administrator=True)
     async def disable(self, ctx: commands.Context):
-        try:
-            await asyncio.to_thread(db_client.update_guild_settings, ctx.guild.id, {"k4_defence_enabled": False})
+        await _defer_if_interaction(ctx)
+        res = await asyncio.to_thread(db_client.update_guild_settings, ctx.guild.id, {"k4_defence_enabled": False})
+        if res:
             await ctx.send(embed=discord.Embed(description="[OFF] **K4 Defence has been DISABLED.**", color=discord.Color.red()))
-        except Exception as e:
+        else:
             await ctx.send(embed=discord.Embed(description="[Warning] Database error.", color=discord.Color.red()))
  
     @k4defence.command(name="status", description="Check if K4 Defence is currently active.")
     @commands.has_permissions(administrator=True)
     async def status(self, ctx: commands.Context):
+        await _defer_if_interaction(ctx)
         settings = await asyncio.to_thread(db_client.get_guild_settings, str(ctx.guild.id))
         is_enabled = settings.get("k4_defence_enabled", False)
         
@@ -506,7 +680,7 @@ class K4DefenceCog(commands.Cog, name="K4 Defence"):
         if mute_role_id:
             embed.add_field(name="Mute Role", value=f"<@&{mute_role_id}>", inline=False)
         else:
-            embed.add_field(name="[Warning] Mute Role Missing", value="No mute role configured! K4 Defence will delete messages but cannot mute users. Please set a mute role via Dashboard or `/automod modlog_set`.", inline=False)
+            embed.add_field(name="[Warning] Mute Role Missing", value="No mute role configured! K4 Defence will delete messages but cannot mute users. Create/assign a mute role in the Dashboard Moderation tab.", inline=False)
             
         await ctx.send(embed=embed)
 

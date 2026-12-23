@@ -4,7 +4,75 @@ from discord import app_commands
 import random
 import asyncio
 import datetime
+import logging
 from src.db import client as db_client
+
+logger = logging.getLogger("kaizo_bot.giveaways")
+
+
+def _utc_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _parse_utc_datetime(raw: str) -> datetime.datetime:
+    dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def _parse_embed_color(color_val) -> int:
+    if isinstance(color_val, int):
+        return color_val
+    if isinstance(color_val, str):
+        cleaned = color_val.strip().lstrip("#")
+        if cleaned:
+            try:
+                return int(cleaned, 16)
+            except ValueError:
+                pass
+    return 0x9B59B6
+
+
+def _safe_http_url(url) -> str | None:
+    if isinstance(url, str):
+        cleaned = url.strip()
+        if cleaned.startswith(("http://", "https://")):
+            return cleaned
+    return None
+
+
+def _build_giveaway_embed(data: dict, embed_config: dict, end_dt: datetime.datetime, entries_count: int) -> discord.Embed:
+    title = embed_config.get("title") or "[GIVEAWAY] GIVEAWAY [GIVEAWAY]"
+    base_desc = embed_config.get("description") or (
+        f"Click the button below to enter!\n\n"
+        f"**Prize:** {data['prize']}\n"
+        f"**Winners:** {data['winners_count']}\n"
+        f"**Hosted by:** <@{data['host_id']}>\n"
+        f"**Ends in:** <t:{int(end_dt.timestamp())}:R>"
+    )
+    desc_lines = base_desc.split("\n")
+    filtered_lines = [
+        line for line in desc_lines
+        if not (line.startswith("**Entries:**") or line.startswith("**Total Entries:**") or "Entries:" in line)
+    ]
+    desc = "\n".join(filtered_lines) + f"\n**Total Entries:** {entries_count}"
+
+    embed = discord.Embed(title=title, description=desc, color=_parse_embed_color(embed_config.get("color")))
+    thumbnail = _safe_http_url(embed_config.get("thumbnail"))
+    if thumbnail:
+        embed.set_thumbnail(url=thumbnail)
+    image = _safe_http_url(embed_config.get("image"))
+    if image:
+        embed.set_image(url=image)
+    if embed_config.get("footer"):
+        embed.set_footer(text=embed_config["footer"], icon_url=_safe_http_url(embed_config.get("footer_icon")))
+    return embed
+
+async def _defer_if_interaction(ctx: commands.Context, *, ephemeral: bool = False) -> None:
+    if isinstance(getattr(ctx, "interaction", None), discord.Interaction):
+        await ctx.defer(ephemeral=ephemeral)
+
 
 class GiveawayView(discord.ui.View):
     def __init__(self, db_id: str, bot: commands.Bot):
@@ -15,7 +83,6 @@ class GiveawayView(discord.ui.View):
         # Setup entry button with persistent custom ID
         self.enter_button = discord.ui.Button(
             label="Enter Giveaway",
-            emoji="[GIVEAWAY]",
             style=discord.ButtonStyle.primary,
             custom_id=f"giveaway_enter:{db_id}"
         )
@@ -24,28 +91,29 @@ class GiveawayView(discord.ui.View):
 
     async def enter_giveaway_callback(self, interaction: discord.Interaction):
         try:
+            await interaction.response.defer(ephemeral=True)
             # Fetch latest giveaway status from Supabase
             res = await asyncio.to_thread(db_client.table("giveaways").select("*").eq("id", self.db_id).execute)
             if not res.data:
-                return await interaction.response.send_message("This giveaway has ended or does not exist.", ephemeral=True)
+                return await interaction.followup.send("This giveaway has ended or does not exist.", ephemeral=True)
             
             data = res.data[0]
             embed_config = data.get("embed_config") or {}
             
             # Check if ended in config
             if embed_config.get("ended"):
-                return await interaction.response.send_message("This giveaway has already ended.", ephemeral=True)
+                return await interaction.followup.send("This giveaway has already ended.", ephemeral=True)
                 
             # Verify timing
             end_time_str = data["end_time"]
             try:
-                end_dt = datetime.datetime.fromisoformat(end_time_str.replace("Z", "+00:00"))
+                end_dt = _parse_utc_datetime(end_time_str)
             except Exception:
-                return await interaction.response.send_message("Invalid timing configuration for this giveaway.", ephemeral=True)
+                return await interaction.followup.send("Invalid timing configuration for this giveaway.", ephemeral=True)
                 
-            now_dt = datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc)
+            now_dt = _utc_now()
             if now_dt >= end_dt:
-                return await interaction.response.send_message("This giveaway has already ended.", ephemeral=True)
+                return await interaction.followup.send("This giveaway has already ended.", ephemeral=True)
                 
             guild = interaction.guild
             member = interaction.user
@@ -68,16 +136,16 @@ class GiveawayView(discord.ui.View):
                 if reverse:
                     is_disqualified = any(r_id in member_role_ids for r_id in allowed_roles)
                     if is_disqualified:
-                        return await interaction.response.send_message("You have a blacklisted role and cannot enter.", ephemeral=True)
+                        return await interaction.followup.send("You have a blacklisted role and cannot enter.", ephemeral=True)
                 else:
                     if not has_match:
-                        return await interaction.response.send_message("You do not possess the required roles to enter.", ephemeral=True)
+                        return await interaction.followup.send("You do not possess the required roles to enter.", ephemeral=True)
             
             # Append participant (prevent duplicate entries)
             participants = embed_config.get("participants", [])
             user_id_str = str(interaction.user.id)
             if user_id_str in participants:
-                return await interaction.response.send_message("You have already entered this giveaway!", ephemeral=True)
+                return await interaction.followup.send("You have already entered this giveaway!", ephemeral=True)
                 
             participants.append(user_id_str)
             embed_config["participants"] = participants
@@ -86,43 +154,22 @@ class GiveawayView(discord.ui.View):
             await asyncio.to_thread(db_client.table("giveaways").update({"embed_config": embed_config}).eq("id", self.db_id).execute)
             
             # Send positive feedback to user
-            await interaction.response.send_message("[GIVEAWAY] You have successfully entered the giveaway!", ephemeral=True)
+            await interaction.followup.send("[GIVEAWAY] You have successfully entered the giveaway!", ephemeral=True)
             
             # Update embed count dynamically
-            title = embed_config.get("title") or "[GIVEAWAY] GIVEAWAY [GIVEAWAY]"
-            base_desc = embed_config.get("description") or f"Click the button below to enter!\n\n**Prize:** {data['prize']}\n**Winners:** {data['winners_count']}\n**Hosted by:** <@{data['host_id']}>\n**Ends in:** <t:{int(end_dt.timestamp())}:R>"
-            
-            # Clean up and rebuild description showing dynamic participant count
-            desc_lines = base_desc.split("\n")
-            filtered_lines = [line for line in desc_lines if not (line.startswith("**Entries:**") or line.startswith("**Total Entries:**") or "Entries:" in line)]
-            desc = "\n".join(filtered_lines) + f"\n**Total Entries:** {len(participants)}"
-            
-            color_val = embed_config.get("color") or "#9B59B6"
-            if isinstance(color_val, str):
-                if color_val.startswith("#"):
-                    color = int(color_val[1:], 16)
-                else:
-                    color = int(color_val, 16)
-            else:
-                color = color_val
-                
-            embed = discord.Embed(title=title, description=desc, color=color)
-            if embed_config.get("thumbnail"):
-                embed.set_thumbnail(url=embed_config["thumbnail"])
-            if embed_config.get("image"):
-                embed.set_image(url=embed_config["image"])
-            if embed_config.get("footer"):
-                icon_url = embed_config.get("footer_icon")
-                embed.set_footer(text=embed_config["footer"], icon_url=icon_url if icon_url else None)
+            embed = _build_giveaway_embed(data, embed_config, end_dt, len(participants))
                 
             # Edit original message with updated embed
             await interaction.message.edit(embed=embed, view=self)
             
-        except Exception as e:
-            print("Error in giveaway interactive callback:", e)
+        except Exception:
+            logger.exception("Error in giveaway interactive callback for %s", self.db_id)
             try:
-                await interaction.response.send_message("Failed to process entry. Please try again.", ephemeral=True)
-            except:
+                if interaction.response.is_done():
+                    await interaction.followup.send("Failed to process entry. Please try again.", ephemeral=True)
+                else:
+                    await interaction.response.send_message("Failed to process entry. Please try again.", ephemeral=True)
+            except Exception:
                 pass
 
 class GiveawayHelpView(discord.ui.View):
@@ -203,7 +250,8 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.active_giveaways = {}  # message_id -> asyncio.Task
-        self._starting_pending = set()  # db_id values already claimed
+        self._starting_pending = set()  # db_id values already claimed by startup/poller
+        self._sending_giveaways = set()  # db_id values currently inside start_dashboard_giveaway
 
     async def cog_load(self):
         # Schedule startup load task and remote pending giveaway poller
@@ -218,6 +266,10 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
     async def pending_giveaways_loop(self):
         if self.bot.is_ready():
             await self._poll_pending_giveaways()
+
+    @pending_giveaways_loop.before_loop
+    async def _before_pending_giveaways(self):
+        await self.bot.wait_until_ready()
 
     async def _poll_pending_giveaways(self):
         try:
@@ -260,11 +312,11 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
                 
                 end_time_str = data["end_time"]
                 try:
-                    end_dt = datetime.datetime.fromisoformat(end_time_str.replace("Z", "+00:00"))
+                    end_dt = _parse_utc_datetime(end_time_str)
                 except Exception:
                     continue
                     
-                now_dt = datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc)
+                now_dt = _utc_now()
                 delay = (end_dt - now_dt).total_seconds()
                 
                 if delay <= 0:
@@ -290,11 +342,20 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
                 self._starting_pending.discard(db_id)
 
     async def start_dashboard_giveaway(self, db_id: str) -> bool:
+        if db_id in self._sending_giveaways:
+            return False
+        self._sending_giveaways.add(db_id)
         try:
             res = await asyncio.to_thread(db_client.table("giveaways").select("*").eq("id", db_id).execute)
             if not res.data:
                 return False
             data = res.data[0]
+            embed_config = data.get("embed_config") or {}
+            if embed_config.get("ended"):
+                return False
+            existing_msg_id = str(data.get("message_id") or "")
+            if existing_msg_id and existing_msg_id != "pending":
+                return False
             
             guild_id = int(data["guild_id"])
             channel_id = int(data["channel_id"])
@@ -302,42 +363,22 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
             if not guild:
                 return False
             channel = guild.get_channel(channel_id)
+            if not channel and hasattr(guild, "get_channel_or_thread"):
+                channel = guild.get_channel_or_thread(channel_id)
             if not channel:
-                return False
+                try:
+                    channel = await guild.fetch_channel(channel_id)
+                except (discord.NotFound, discord.HTTPException):
+                    logger.warning("Giveaway %s channel %s could not be fetched in guild %s", db_id, channel_id, guild_id)
+                    return False
                 
-            embed_config = data.get("embed_config") or {}
             if "participants" not in embed_config:
                 embed_config["participants"] = []
                 # Sync back to Supabase
                 await asyncio.to_thread(db_client.table("giveaways").update({"embed_config": embed_config}).eq("id", db_id).execute)
                 
-            title = embed_config.get("title") or "[GIVEAWAY] GIVEAWAY [GIVEAWAY]"
-            end_dt = datetime.datetime.fromisoformat(data["end_time"].replace("Z", "+00:00"))
-            
-            base_desc = embed_config.get("description") or f"Click the button below to enter!\n\n**Prize:** {data['prize']}\n**Winners:** {data['winners_count']}\n**Hosted by:** <@{data['host_id']}>\n**Ends in:** <t:{int(end_dt.timestamp())}:R>"
-            
-            # Add dynamic participants entries line
-            desc_lines = base_desc.split("\n")
-            filtered_lines = [line for line in desc_lines if not (line.startswith("**Entries:**") or line.startswith("**Total Entries:**") or "Entries:" in line)]
-            desc = "\n".join(filtered_lines) + f"\n**Total Entries:** 0"
-            
-            color_val = embed_config.get("color") or "#9B59B6"
-            if isinstance(color_val, str):
-                if color_val.startswith("#"):
-                    color = int(color_val[1:], 16)
-                else:
-                    color = int(color_val, 16)
-            else:
-                color = color_val
-                
-            embed = discord.Embed(title=title, description=desc, color=color)
-            if embed_config.get("thumbnail"):
-                embed.set_thumbnail(url=embed_config["thumbnail"])
-            if embed_config.get("image"):
-                embed.set_image(url=embed_config["image"])
-            if embed_config.get("footer"):
-                icon_url = embed_config.get("footer_icon")
-                embed.set_footer(text=embed_config["footer"], icon_url=icon_url if icon_url else None)
+            end_dt = _parse_utc_datetime(data["end_time"])
+            embed = _build_giveaway_embed(data, embed_config, end_dt, len(embed_config.get("participants", [])))
                 
             # Send message with interactive button view
             view = GiveawayView(db_id, self.bot)
@@ -348,17 +389,16 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
             await asyncio.to_thread(db_client.table("giveaways").update({"message_id": str(msg.id)}).eq("id", db_id).execute)
             
             # Setup delay ending task
-            now_dt = datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc)
-            delay = (end_dt - now_dt).total_seconds()
-            if delay < 0:
-                delay = 0
+            delay = max(0, (end_dt - _utc_now()).total_seconds())
                 
             task = asyncio.create_task(self._end_giveaway_persistent(db_id, delay))
             self.active_giveaways[msg.id] = task
             return True
-        except Exception as e:
-            print("Error starting dashboard giveaway:", e)
+        except Exception:
+            logger.exception("Error starting dashboard giveaway %s", db_id)
             return False
+        finally:
+            self._sending_giveaways.discard(db_id)
 
     async def _end_giveaway_persistent(self, db_id: str, delay: float):
         await asyncio.sleep(delay)
@@ -504,7 +544,7 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
         db_id = str(uuid.uuid4())
         
         # Calculate end time
-        end_time = (datetime.datetime.utcnow() + datetime.timedelta(seconds=duration)).isoformat()
+        end_time = (_utc_now() + datetime.timedelta(seconds=duration)).isoformat()
         
         db_payload = {
             "id": db_id,
@@ -524,9 +564,12 @@ class GiveawaysCog(commands.Cog, name="Giveaways"):
         }
         
         try:
-            await asyncio.to_thread(db_payload_insert := db_client.table("giveaways").insert(db_payload).execute)
+            await _defer_if_interaction(ctx, ephemeral=True)
+            await asyncio.to_thread(db_client.table("giveaways").insert(db_payload).execute)
             await ctx.send("Starting giveaway...", ephemeral=True)
-            await self.start_dashboard_giveaway(db_id)
+            started = await self.start_dashboard_giveaway(db_id)
+            if not started:
+                await ctx.send("Giveaway was saved as pending, but failed to post in this channel. Check bot logs and permissions.")
         except Exception as e:
             await ctx.send(f"Failed to start giveaway: {e}")
 

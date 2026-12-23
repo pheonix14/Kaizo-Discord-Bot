@@ -2,8 +2,14 @@ import asyncio
 import discord
 from discord.ext import commands
 from discord import app_commands
+from src.bot.anti_nuke import AntiNukeEngine
 from src.db import client as db_client
 from src import config
+
+
+async def _defer_if_interaction(ctx: commands.Context, *, ephemeral: bool = False) -> None:
+    if isinstance(getattr(ctx, "interaction", None), discord.Interaction):
+        await ctx.defer(ephemeral=ephemeral)
 
 class AutomodHelpView(discord.ui.View):
     def __init__(self, author_id: int):
@@ -90,6 +96,27 @@ class AutomodCog(commands.Cog, name="Automod"):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self.anti_nuke = AntiNukeEngine(bot)
+
+    @commands.Cog.listener()
+    async def on_member_ban(self, guild: discord.Guild, user: discord.abc.User):
+        await self.anti_nuke.handle_member_ban(guild, user)
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member):
+        await self.anti_nuke.handle_member_remove(member)
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
+        await self.anti_nuke.handle_channel_delete(channel)
+
+    @commands.Cog.listener()
+    async def on_guild_role_delete(self, role: discord.Role):
+        await self.anti_nuke.handle_role_delete(role)
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member):
+        await self.anti_nuke.handle_member_join(member)
 
     @commands.hybrid_command(name="automod", description="Show AutoMod & Security configuration help.")
     async def automod_command(self, ctx: commands.Context):
@@ -100,6 +127,7 @@ class AutomodCog(commands.Cog, name="Automod"):
     @commands.hybrid_command(name="automod_status", description="Checks the bot protection status for the server.")
     @commands.has_permissions(manage_guild=True)
     async def automod_status(self, ctx: commands.Context):
+        await _defer_if_interaction(ctx)
         settings = await asyncio.to_thread(db_client.get_guild_settings, ctx.guild.id, ctx.guild.name)
         status_emoji = "Active" if settings.get("is_active") else "Disabled"
         
@@ -120,6 +148,7 @@ class AutomodCog(commands.Cog, name="Automod"):
     async def automod_whitelist(self, ctx: commands.Context, member: discord.Member, *, reason: str = "No reason provided"):
         if member.bot:
             return await ctx.send("Bots cannot be whitelisted.")
+        await _defer_if_interaction(ctx)
             
         success = await asyncio.to_thread(db_client.add_to_whitelist, guild_id=ctx.guild.id, 
             user_id=member.id, 
@@ -134,6 +163,7 @@ class AutomodCog(commands.Cog, name="Automod"):
     @app_commands.describe(member="The user to unwhitelist")
     @commands.has_permissions(manage_guild=True)
     async def automod_unwhitelist(self, ctx: commands.Context, member: discord.Member):
+        await _defer_if_interaction(ctx)
         success = await asyncio.to_thread(db_client.remove_from_whitelist, guild_id=ctx.guild.id, user_id=member.id)
         if success:
             await ctx.send(embed=discord.Embed(description=f"[OK] Successfully removed **{member.name}** from the whitelist.", color=discord.Color.green()))
@@ -143,13 +173,16 @@ class AutomodCog(commands.Cog, name="Automod"):
     @commands.hybrid_command(name="automod_logs", description="Gets the recent anti-nuke actions for this server.")
     @commands.has_permissions(manage_guild=True)
     async def automod_logs(self, ctx: commands.Context):
+        await _defer_if_interaction(ctx)
         logs = await asyncio.to_thread(db_client.get_protection_logs, ctx.guild.id, limit=5)
         if not logs:
             return await ctx.send("No protection events logged for this server yet.")
             
         embed = discord.Embed(title="Recent Security Incidents", color=discord.Color.orange())
         for log in logs:
-            time_str = log.get("created_at", "Unknown").split(".")[0].replace("T", " ")
+            raw_created = str(log.get("created_at") or "Unknown")
+            time_str = raw_created.split(".")[0].replace("T", " ")
+            incident_id = str(log.get("id") or "unknown")[:8]
             details = (
                 f"**Event**: {log.get('event_type')}\n"
                 f"**Executor**: {log.get('executor_tag')} ({log.get('executor_id')})\n"
@@ -157,7 +190,7 @@ class AutomodCog(commands.Cog, name="Automod"):
                 f"**Details**: {log.get('details')}\n"
                 f"**Time (UTC)**: {time_str}"
             )
-            embed.add_field(name=f"Incident ID: {log.get('id')[:8]}...", value=details, inline=False)
+            embed.add_field(name=f"Incident ID: {incident_id}...", value=details, inline=False)
             
         embed.set_footer(text="Project Kaizo • Real-time Logs")
         await ctx.send(embed=embed)

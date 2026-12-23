@@ -1071,6 +1071,33 @@ def api_guild_settings(guild_id):
             existing_warn_th["music"].update(music_data)
             payload["warn_thresholds"] = existing_warn_th
 
+        # Pack AutoMod Settings tab toggles into warn_thresholds["automod"]
+        automod_keys = [
+            "antilink_enabled", "antilink_whitelist", "antilink_exempt_roles",
+            "antispam_enabled", "antispam_threshold", "antispam_action",
+            "badwords_enabled", "badwords_list",
+            "caps_enabled", "caps_percent",
+        ]
+        automod_data = {k: payload.pop(k) for k in automod_keys if k in payload}
+        if automod_data or (category and category.startswith("automod_")):
+            existing_warn_th = payload.get("warn_thresholds")
+            if not isinstance(existing_warn_th, dict):
+                existing_warn_th = {}
+                resp = db_client.table("guild_settings").select("warn_thresholds").eq("guild_id", guild_id).execute()
+                if resp.data:
+                    existing_warn_th = resp.data[0].get("warn_thresholds") or {}
+                    if isinstance(existing_warn_th, str):
+                        try:
+                            existing_warn_th = json.loads(existing_warn_th)
+                        except Exception:
+                            existing_warn_th = {}
+                if not isinstance(existing_warn_th, dict):
+                    existing_warn_th = {}
+            if not isinstance(existing_warn_th.get("automod"), dict):
+                existing_warn_th["automod"] = {}
+            existing_warn_th["automod"].update(automod_data)
+            payload["warn_thresholds"] = existing_warn_th
+
         # Safely deserialize JSON string fields from client to write properly to JSONB or array columns
         for key in ["level_roles", "level_permissions", "automod_rules", "admin_roles", "mod_roles"]:
             if key in payload and isinstance(payload[key], str):

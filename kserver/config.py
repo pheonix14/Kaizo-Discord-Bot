@@ -4,6 +4,7 @@ import getpass
 import logging
 import os
 import re
+import sys
 import threading
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -157,7 +158,7 @@ def _save_local_env(values: Dict[str, str]) -> None:
 
 
 def _prompt_missing_local(resolved: Dict[str, Any]) -> None:
-    if is_cloud_runtime():
+    if is_cloud_runtime() or not getattr(sys.stdin, "isatty", lambda: False)():
         return
     prompts = {
         "DISCORD_APP_ID": ("Discord application ID", input),
@@ -200,16 +201,15 @@ def reload_config(client: Optional[Client] = None) -> Dict[str, Any]:
     db_values = _fetch_k_config(client=client)
     resolved: Dict[str, Any] = {}
     for k in MANAGED_KEYS:
-        if k in db_values:
+        env_val = _clean_env(k)
+        if env_val is not None:
+            resolved[k] = env_val
+        elif k in db_values:
             resolved[k] = db_values[k]
+        elif k in _DEFAULTS:
+            resolved[k] = _DEFAULTS[k]
         else:
-            env_val = _clean_env(k)
-            if env_val is not None:
-                resolved[k] = env_val
-            elif k in _DEFAULTS:
-                resolved[k] = _DEFAULTS[k]
-            else:
-                resolved[k] = None
+            resolved[k] = None
 
     _prompt_missing_local(resolved)
 
@@ -219,6 +219,12 @@ def reload_config(client: Optional[Client] = None) -> Dict[str, Any]:
     except (TypeError, ValueError):
         PORT = 8000
     resolved["PORT"] = PORT
+
+    render_external_url = _clean_env("RENDER_EXTERNAL_URL")
+    if render_external_url and _clean_env("HOST_URL") is None:
+        resolved["HOST_URL"] = render_external_url.rstrip("/")
+    if render_external_url and _clean_env("DISCORD_REDIRECT_URI") is None:
+        resolved["DISCORD_REDIRECT_URI"] = f"{render_external_url.rstrip('/')}/callback"
 
     display_host = "127.0.0.1" if HOST == "0.0.0.0" else HOST
     if not resolved.get("HOST_URL"):

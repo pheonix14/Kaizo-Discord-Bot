@@ -5,21 +5,68 @@ import yt_dlp
 import asyncio
 import math
 import os
+import shlex
+import shutil
+import tempfile
 import uuid
 import re
+from pathlib import Path
 
 def clean_error_message(error):
     # Remove ANSI escape sequences
     ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
     cleaned = ansi_escape.sub('', str(error))
     # Strip standard yt-dlp error prefixes
-    cleaned = re.sub(r'^(?i)(?:youtube:\s*|ytdl:\s*|error:\s*|[a-z0-9_-]+:\s*)+', '', cleaned)
+    cleaned = re.sub(r'^(?:youtube:\s*|ytdl:\s*|error:\s*|[a-z0-9_-]+:\s*)+', '', cleaned, flags=re.IGNORECASE)
     return cleaned.strip()
 
+
+def _detect_js_runtimes():
+    runtimes = {}
+    for runtime in ("deno", "node", "bun", "quickjs"):
+        path = shutil.which(runtime)
+        if path:
+            runtimes[runtime] = {"path": path}
+    return runtimes
+
+
+def _build_ffmpeg_options(target: str, *, stream: bool = False, filters: str | None = None, http_headers: dict | None = None) -> dict:
+    before_parts = []
+    if stream and isinstance(target, str) and target.startswith(("http://", "https://")):
+        before_parts.append("-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5")
+        if http_headers:
+            header_lines = []
+            for key, value in http_headers.items():
+                k = str(key).replace("\r", "").replace("\n", "").strip()
+                v = str(value).replace("\r", "").replace("\n", "").strip()
+                if k and v:
+                    header_lines.append(f"{k}: {v}")
+            if header_lines:
+                raw_headers = "\r\n".join(header_lines) + "\r\n"
+                before_parts.append(f"-headers {shlex.quote(raw_headers)}")
+
+    options = "-vn"
+    if filters:
+        options += f' -af "{filters}"'
+
+    opts = {"options": options}
+    if before_parts:
+        opts["before_options"] = " ".join(before_parts)
+    return opts
+
+
+async def _defer_if_interaction(ctx: commands.Context, *, ephemeral: bool = False) -> None:
+    if isinstance(getattr(ctx, "interaction", None), discord.Interaction):
+        await ctx.defer(ephemeral=ephemeral)
+
+
 # --- YTDL Config ---
+music_download_dir = Path(tempfile.gettempdir()) / "kaizo-music"
+music_download_dir.mkdir(parents=True, exist_ok=True)
+
 ytdl_format_options = {
-    'format': 'bestaudio/best',
-    'outtmpl': '%(extractor)s-%(id)s-%(title)s.%(ext)s',
+    'format': 'bestaudio[abr<=96]/bestaudio/best',
+    'outtmpl': str(music_download_dir / '%(id)s-%(title)s.%(ext)s'),
     'restrictfilenames': True,
     'noplaylist': True,
     'nocheckcertificate': True,
@@ -30,13 +77,18 @@ ytdl_format_options = {
     'default_search': 'auto',
     'source_address': '0.0.0.0',
     'noprogress': True,
-    'referer': 'https://www.youtube.com/',
-    'http_headers': {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-    }
 }
+
+js_runtimes = _detect_js_runtimes()
+if js_runtimes:
+    ytdl_format_options['js_runtimes'] = js_runtimes
+    ytdl_format_options['remote_components'] = ['ejs:github']
+
+cookies_file = os.getenv('YOUTUBE_COOKIES_FILE')
+if cookies_file:
+    cookie_path = Path(cookies_file).expanduser()
+    if cookie_path.is_file():
+        ytdl_format_options['cookiefile'] = str(cookie_path)
 
 ffmpeg_options = {
     'before_options': '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5',
@@ -55,21 +107,44 @@ class YTDLSource(discord.PCMVolumeTransformer):
         self.requester = data.get('requester')
 
     @classmethod
-    async def from_url(cls, url, *, loop=None, stream=False, requester=None, filters=None):
+    async def from_url(cls, url, *, loop=None, stream=False, requester=None, filters=None, preextracted=None):
         loop = loop or asyncio.get_event_loop()
-        data = await loop.run_in_executor(None, lambda: ytdl.extract_info(url, download=not stream))
+        if preextracted and (not stream or preextracted.get('url')):
+            data = dict(preextracted)
+        else:
+            data = await loop.run_in_executor(None, lambda: ytdl.extract_info(url, download=not stream))
+
+        if not data:
+            raise ValueError("No track metadata returned.")
 
         if 'entries' in data:
-            data = data['entries'][0]
+            entries = [e for e in (data.get('entries') or []) if e]
+            if not entries:
+                raise ValueError("No playable track found.")
+            data = dict(entries[0])
 
-        filename = data['url'] if stream else ytdl.prepare_filename(data)
-        
-        ff_opts = ffmpeg_options.copy()
-        if filters:
-            ff_opts['options'] += f' -af "{filters}"'
+        if stream:
+            filename = data.get('url')
+            if not filename:
+                raise ValueError("No stream URL available for this track.")
+        else:
+            filename = ytdl.prepare_filename(data)
+            if not os.path.isfile(filename):
+                raise FileNotFoundError(f"Downloaded audio file not found: {filename}")
 
-        source = discord.FFmpegPCMAudio(filename, **ff_opts)
+        ff_opts = _build_ffmpeg_options(
+            filename,
+            stream=stream,
+            filters=filters,
+            http_headers=data.get('http_headers') if stream else None,
+        )
+
+        ffmpeg_executable = shutil.which("ffmpeg")
+        if not ffmpeg_executable:
+            raise RuntimeError("FFmpeg executable not found on PATH")
+        source = discord.FFmpegPCMAudio(filename, executable=ffmpeg_executable, **ff_opts)
         data['requester'] = requester
+        data['_kaizo_filename'] = filename if not stream else None
         return cls(source, data=data)
 
 class MusicDownloadView(discord.ui.View):
@@ -256,10 +331,13 @@ class MusicCog(commands.Cog, name="Music"):
 
     async def play_next(self, ctx):
         player = self.get_player(ctx.guild.id)
+        if not ctx.voice_client or not ctx.voice_client.is_connected():
+            player.current = None
+            return
         
         if player.loop_mode == "song" and player.current:
-            # Replay the same song
-            song = player.current['data']
+            # Replay the same queued track.
+            song = player.current
         elif len(player.queue) > 0:
             song = player.queue.pop(0)
             if player.loop_mode == "queue":
@@ -269,17 +347,48 @@ class MusicCog(commands.Cog, name="Music"):
             return await ctx.send("Queue finished.")
 
         player.current = song
+        fresh_data = song.pop('_fresh_data', None)
         
         try:
             filters = player.get_filter_string()
-            source = await YTDLSource.from_url(song['url'], loop=self.bot.loop, stream=True, requester=song['requester'], filters=filters)
+            source = await YTDLSource.from_url(
+                song['url'],
+                loop=self.bot.loop,
+                stream=True,
+                requester=song['requester'],
+                filters=filters,
+                preextracted=fresh_data,
+            )
             source.volume = player.volume
-            
-            ctx.voice_client.play(source, after=lambda e: self.bot.loop.create_task(self.play_next(ctx)))
-            await ctx.send(embed=discord.Embed(description=f"Now Playing: **{source.title}**\nRequested by: {source.requester.mention}", color=0x3498DB))
+
+            if not ctx.voice_client or not ctx.voice_client.is_connected():
+                player.current = None
+                return
+
+            def playback_finished(error):
+                if error:
+                    asyncio.run_coroutine_threadsafe(
+                        ctx.send(f"Playback error: {clean_error_message(error)}"),
+                        self.bot.loop,
+                    )
+                filename = source.data.get('_kaizo_filename')
+                if filename:
+                    try:
+                        os.remove(filename)
+                    except OSError:
+                        pass
+                if ctx.voice_client and ctx.voice_client.is_connected():
+                    asyncio.run_coroutine_threadsafe(self.play_next(ctx), self.bot.loop)
+
+            ctx.voice_client.play(source, after=playback_finished)
+            await ctx.send(embed=discord.Embed(description=f"Now Playing: **{source.title}**\nRequested by: **{source.requester}**", color=0x3498DB))
         except Exception as e:
             await ctx.send(f"Error playing track: {clean_error_message(e)}")
-            await self.play_next(ctx)
+            if player.loop_mode == "song":
+                player.current = None
+                return
+            if ctx.voice_client and ctx.voice_client.is_connected():
+                await self.play_next(ctx)
 
     # ── Group ────────────────────────────────────────────────────────────────
     
@@ -296,6 +405,7 @@ class MusicCog(commands.Cog, name="Music"):
     async def join(self, ctx: commands.Context):
         if not ctx.author.voice:
             return await ctx.send("You are not connected to a voice channel.")
+        await _defer_if_interaction(ctx)
         channel = ctx.author.voice.channel
         
         if ctx.voice_client is not None:
@@ -318,11 +428,11 @@ class MusicCog(commands.Cog, name="Music"):
     @music.command(name="play", description="Play a song from YouTube.")
     @app_commands.describe(query="Song name or URL")
     async def play(self, ctx: commands.Context, *, query: str):
+        if not ctx.voice_client and not ctx.author.voice:
+            return await ctx.send("You need to be in a voice channel to play music.")
+        await _defer_if_interaction(ctx)
         if not ctx.voice_client:
-            if ctx.author.voice:
-                await ctx.author.voice.channel.connect()
-            else:
-                return await ctx.send("You need to be in a voice channel to play music.")
+            await ctx.author.voice.channel.connect()
                 
         msg = await ctx.send(embed=discord.Embed(description=f"Searching for `{query}`...", color=0x3498DB))
         
@@ -332,16 +442,20 @@ class MusicCog(commands.Cog, name="Music"):
             
             loop = self.bot.loop or asyncio.get_event_loop()
             data = await loop.run_in_executor(None, lambda: ytdl.extract_info(search_query, download=False))
-            if 'entries' in data:
-                if not data['entries']:
+            if data and 'entries' in data:
+                entries = [e for e in (data.get('entries') or []) if e]
+                if not entries:
                     return await msg.edit(content="No results found.", embed=None)
-                data = data['entries'][0]
+                data = entries[0]
+            if not data:
+                return await msg.edit(content="No results found.", embed=None)
                 
             song = {
-                'url': data['webpage_url'],
-                'title': data['title'],
+                'url': data.get('webpage_url') or data.get('url') or query,
+                'title': data.get('title') or query,
                 'requester': ctx.author,
-                'data': data
+                'data': data,
+                '_fresh_data': data,
             }
             
             player = self.get_player(ctx.guild.id)
@@ -349,7 +463,7 @@ class MusicCog(commands.Cog, name="Music"):
             
             await msg.edit(embed=discord.Embed(description=f"Added **{song['title']}** to the queue!", color=discord.Color.green()))
             
-            if not ctx.voice_client.is_playing():
+            if not ctx.voice_client.is_playing() and not ctx.voice_client.is_paused():
                 await self.play_next(ctx)
                 
         except Exception as e:
@@ -497,6 +611,9 @@ class MusicCog(commands.Cog, name="Music"):
 
     @music.command(name="playlist_load", description="Load a saved playlist into your queue.")
     async def playlist_load(self, ctx: commands.Context, name: str):
+        if not ctx.voice_client and not ctx.author.voice:
+            return await ctx.send("You need to be in a voice channel.")
+        await _defer_if_interaction(ctx)
         from src.db import client as db_client
         playlist = await asyncio.to_thread(db_client.get_playlist, str(ctx.guild.id), name, str(ctx.author.id))
         
@@ -504,10 +621,7 @@ class MusicCog(commands.Cog, name="Music"):
             return await ctx.send("Playlist not found.")
             
         if not ctx.voice_client:
-            if ctx.author.voice:
-                await ctx.author.voice.channel.connect()
-            else:
-                return await ctx.send("You need to be in a voice channel.")
+            await ctx.author.voice.channel.connect()
                 
         player = self.get_player(ctx.guild.id)
         tracks = playlist.get("k_music_playlist_tracks") or playlist.get("music_playlist_tracks") or []
@@ -527,7 +641,7 @@ class MusicCog(commands.Cog, name="Music"):
             
         await ctx.send(embed=discord.Embed(description=f"Loaded **{len(tracks)}** tracks from **{name}** into the queue.", color=discord.Color.green()))
         
-        if not ctx.voice_client.is_playing():
+        if not ctx.voice_client.is_playing() and not ctx.voice_client.is_paused():
             await self.play_next(ctx)
 
     # ── Downloader ───────────────────────────────────────────────────────────
@@ -535,6 +649,7 @@ class MusicCog(commands.Cog, name="Music"):
     @music.command(name="download", description="Search and download a track directly to Discord as an MP3.")
     @app_commands.describe(query="Search query for the song")
     async def download(self, ctx: commands.Context, *, query: str):
+        await _defer_if_interaction(ctx)
         msg = await ctx.send(embed=discord.Embed(description=f"Searching for top 5 results for `{query}`...", color=0x3498DB))
         
         try:
@@ -578,11 +693,11 @@ class MusicCog(commands.Cog, name="Music"):
     @music.command(name="search", description="Search YouTube and select a track to play.")
     @app_commands.describe(query="Search keywords")
     async def search(self, ctx: commands.Context, *, query: str):
+        if not ctx.voice_client and not ctx.author.voice:
+            return await ctx.send("You need to be in a voice channel to play music.")
+        await _defer_if_interaction(ctx)
         if not ctx.voice_client:
-            if ctx.author.voice:
-                await ctx.author.voice.channel.connect()
-            else:
-                return await ctx.send("You need to be in a voice channel to play music.")
+            await ctx.author.voice.channel.connect()
                 
         msg = await ctx.send(embed=discord.Embed(description=f"Searching for top 5 results for `{query}`...", color=0x3498DB))
         
@@ -629,7 +744,7 @@ class MusicCog(commands.Cog, name="Music"):
                         player = self.cog.get_player(ctx.guild.id)
                         player.queue.append(song)
                         
-                        if not ctx.voice_client.is_playing():
+                        if not ctx.voice_client.is_playing() and not ctx.voice_client.is_paused():
                             await self.cog.play_next(ctx)
                             
                     return callback
