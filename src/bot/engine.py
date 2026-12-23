@@ -9,7 +9,10 @@ from discord.ext import commands
 
 from src import config
 from src.bot.interactions import defer_if_needed
+from src.bot.voice_dave_fix import apply_dave_voice_patch
 from src.db import client as db_client
+
+apply_dave_voice_patch()
 
 # Configure Logger
 logging.basicConfig(level=logging.INFO)

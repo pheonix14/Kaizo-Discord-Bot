@@ -13,6 +13,9 @@ import re
 from pathlib import Path
 from src.bot.interactions import defer_if_needed as _defer_if_interaction
 from src.bot.presence import refresh_bot_status, set_bot_activity
+from src.bot.voice_dave_fix import apply_dave_voice_patch
+
+apply_dave_voice_patch()
 
 def clean_error_message(error):
     # Remove ANSI escape sequences
@@ -35,7 +38,9 @@ def _detect_js_runtimes():
 def _build_ffmpeg_options(target: str, *, stream: bool = False, filters: str | None = None, http_headers: dict | None = None) -> dict:
     before_parts = []
     if stream and isinstance(target, str) and target.startswith(("http://", "https://")):
-        before_parts.append("-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5")
+        before_parts.append(
+            "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -reconnect_on_network_error 1 -reconnect_on_http_error 4xx,5xx"
+        )
         if http_headers:
             header_lines = []
             for key, value in http_headers.items():
@@ -314,6 +319,19 @@ class MusicHelpView(discord.ui.View):
         await interaction.response.edit_message(embed=self.make_embed(), view=self)
 
 
+async def _wait_for_dave_ready(voice_client, timeout: float = 2.0) -> None:
+    """Wait briefly for initial DAVE E2EE key establishment before transmitting Opus frames."""
+    conn = getattr(voice_client, "_connection", None)
+    proto = getattr(conn, "dave_protocol_version", 0)
+    if not isinstance(proto, int) or proto <= 0:
+        return
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not getattr(conn, "can_encrypt", False):
+        if asyncio.get_running_loop().time() >= deadline:
+            break
+        await asyncio.sleep(0.05)
+
+
 class MusicCog(commands.Cog, name="Music"):
     """Music playback and advanced audio filters."""
 
@@ -362,6 +380,8 @@ class MusicCog(commands.Cog, name="Music"):
             if not ctx.voice_client or not ctx.voice_client.is_connected():
                 player.current = None
                 return
+
+            await _wait_for_dave_ready(ctx.voice_client)
 
             def playback_finished(error):
                 if error:
