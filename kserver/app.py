@@ -791,6 +791,77 @@ def api_guild_command_patch(guild_id, command_name):
         return jsonify({"error": str(exc)}), 500
 
 
+def _deploy_ticket_panel_rest(guild_id: str, channel_id: str, settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Lock the ticket panel channel via Discord REST and post a fresh Open Ticket button."""
+    ch_id = str(channel_id)
+    ch_info = discord_rest.get_channel(ch_id)
+    overwrites = ch_info.get("permission_overwrites") or []
+
+    SEND_MESSAGES = 0x800
+    SEND_MESSAGES_IN_THREADS = 0x4000000000
+    ADD_REACTIONS = 0x40
+    VIEW_CHANNEL = 0x400
+    READ_MESSAGE_HISTORY = 0x10000
+    lock_deny = SEND_MESSAGES | SEND_MESSAGES_IN_THREADS | ADD_REACTIONS
+
+    ev = next((o for o in overwrites if str(o.get("id")) == str(guild_id)), {})
+    ev_allow = (int(ev.get("allow") or 0) & ~lock_deny) | VIEW_CHANNEL | READ_MESSAGE_HISTORY
+    ev_deny = (int(ev.get("deny") or 0) | lock_deny) & ~(VIEW_CHANNEL | READ_MESSAGE_HISTORY)
+    discord_rest.edit_channel_permissions(ch_id, str(guild_id), allow=ev_allow, deny=ev_deny, overwrite_type=0)
+
+    support_role_id = str(settings.get("ticket_support_role") or "").strip()
+    if support_role_id.isdigit():
+        sr = next((o for o in overwrites if str(o.get("id")) == support_role_id), {})
+        sr_allow = int(sr.get("allow") or 0) | VIEW_CHANNEL | READ_MESSAGE_HISTORY
+        sr_deny = int(sr.get("deny") or 0) & ~(VIEW_CHANNEL | READ_MESSAGE_HISTORY)
+        discord_rest.edit_channel_permissions(ch_id, support_role_id, allow=sr_allow, deny=sr_deny, overwrite_type=0)
+
+    try:
+        recent_msgs = discord_rest.get_channel_messages(ch_id, limit=25)
+        for msg in recent_msgs:
+            if not (msg.get("author") or {}).get("bot"):
+                continue
+            has_ticket_btn = any(
+                comp.get("custom_id") == "create_ticket"
+                for row in (msg.get("components") or [])
+                for comp in (row.get("components") or [])
+            )
+            if has_ticket_btn:
+                try:
+                    discord_rest.delete_message(ch_id, str(msg["id"]))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    color_hex = str(settings.get("embed_color") or "#0affe4").lstrip("#")
+    try:
+        color_val = int(color_hex, 16)
+    except ValueError:
+        color_val = 0x0AFFE4
+
+    desc = str(settings.get("ticket_panel_message") or "").strip()
+    if not desc:
+        desc = "Need help from our team? Click **Open Ticket** below to start a private support thread."
+
+    embed = {"title": "🎫 Support Tickets", "description": desc, "color": color_val}
+    components = [
+        {
+            "type": 1,
+            "components": [
+                {
+                    "type": 2,
+                    "style": 1,
+                    "label": "Open Ticket",
+                    "custom_id": "create_ticket",
+                }
+            ],
+        }
+    ]
+    sent = discord_rest.send_message(ch_id, embeds=[embed], components=components)
+    return {"message_id": str(sent.get("id", "")), "channel_name": ch_info.get("name", ch_id)}
+
+
 def _read_warn_thresholds(guild_id: str) -> Dict[str, Any]:
     resp = db.table("guild_settings").select("warn_thresholds").eq("guild_id", guild_id).execute()
     if not resp.data:
@@ -957,6 +1028,21 @@ def api_guild_settings(guild_id):
         existing["automod"].update(automod_data)
         payload["warn_thresholds"] = existing
 
+    has_ticket_panel_field = "ticket_panel_channel" in payload
+    ticket_panel_channel = payload.pop("ticket_panel_channel", None) if has_ticket_panel_field else None
+    if has_ticket_panel_field or category == "tickets":
+        existing = payload.get("warn_thresholds") if isinstance(payload.get("warn_thresholds"), dict) else _read_warn_thresholds(guild_id)
+        if not isinstance(existing.get("tickets"), dict):
+            existing["tickets"] = {}
+        if has_ticket_panel_field:
+            existing["tickets"]["ticket_panel_channel"] = ticket_panel_channel or None
+        payload["warn_thresholds"] = existing
+        if "ticket_limit" in payload:
+            try:
+                payload["ticket_limit"] = max(1, int(payload["ticket_limit"]))
+            except (TypeError, ValueError):
+                payload["ticket_limit"] = 1
+
     for key in ["level_roles", "level_permissions", "automod_rules", "admin_roles", "mod_roles"]:
         if key in payload and isinstance(payload[key], str):
             try:
@@ -992,6 +1078,24 @@ def api_guild_settings(guild_id):
             db_payload["guild_id"] = guild_id
             db.table("guild_settings").insert(db_payload).execute()
         db.clear_guild_cache(guild_id)
+
+        if category == "tickets" or has_ticket_panel_field:
+            merged_settings = db.get_guild_settings(guild_id)
+            panel_ch_id = str(merged_settings.get("ticket_panel_channel") or "").strip()
+            if panel_ch_id and merged_settings.get("ticket_enabled") is not False:
+                try:
+                    deploy_res = _deploy_ticket_panel_rest(guild_id, panel_ch_id, merged_settings)
+                    return jsonify({
+                        "success": True,
+                        "ticket_panel_deployed": True,
+                        "channel_id": panel_ch_id,
+                        "message_id": deploy_res.get("message_id"),
+                        "message": f"Ticket settings saved! Locked #{deploy_res.get('channel_name', panel_ch_id)} and posted Open Ticket button.",
+                    }), 200
+                except Exception as deploy_exc:
+                    logger.warning(f"Direct REST ticket panel deploy failed, queuing remote task: {deploy_exc}")
+                    db.enqueue_bot_task(guild_id, "deploy_ticket_panel", {"ticket_panel_channel": panel_ch_id})
+
         return jsonify({"success": True, "message": f"{category.capitalize() + ' s' if category else 'S'}ettings saved successfully!"}), 200
     except Exception as exc:
         return jsonify({"success": False, "error": str(exc)}), 500
@@ -1062,11 +1166,18 @@ def api_guild_goodbye_test(guild_id):
     return _send_welcome_or_goodbye_test(guild_id, is_join=False)
 
 
-@app.route("/api/guild/<guild_id>/reaction_roles", methods=["PATCH"])
+@app.route("/api/guild/<guild_id>/reaction_roles", methods=["GET", "PATCH"])
 def api_guild_reaction_roles(guild_id):
     err = _require_guild_access(guild_id, include_success=True)
     if err:
         return err
+    if request.method == "GET":
+        try:
+            resp = db.table("reaction_roles").select("*").eq("guild_id", guild_id).order("created_at", desc=True).execute()
+            return jsonify({"success": True, "items": resp.data or []}), 200
+        except Exception as exc:
+            return jsonify({"success": False, "error": str(exc)}), 500
+
     payload = request.get_json() or {}
     db_payload = {
         "guild_id": guild_id,
@@ -1078,6 +1189,18 @@ def api_guild_reaction_roles(guild_id):
     try:
         db.table("reaction_roles").insert(db_payload).execute()
         return jsonify({"success": True, "message": "Reaction role added successfully!"}), 200
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/api/guild/<guild_id>/reaction_roles/<entry_id>", methods=["DELETE"])
+def api_guild_delete_reaction_role(guild_id, entry_id):
+    err = _require_guild_access(guild_id, include_success=True)
+    if err:
+        return err
+    try:
+        db.table("reaction_roles").delete().eq("guild_id", guild_id).eq("id", entry_id).execute()
+        return jsonify({"success": True, "message": "Self-role entry removed."}), 200
     except Exception as exc:
         return jsonify({"success": False, "error": str(exc)}), 500
 
@@ -1139,7 +1262,17 @@ def _parse_button_emoji(raw: Any) -> Optional[Dict[str, Any]]:
             "id": custom_match.group(3),
             "animated": bool(custom_match.group(1)),
         }
-    return {"name": text}
+    has_emoji_cp = any(
+        (0x1F000 <= ord(ch) <= 0x1FAFF)
+        or (0x2600 <= ord(ch) <= 0x27BF)
+        or (0x2B00 <= ord(ch) <= 0x2BFF)
+        or (0x2300 <= ord(ch) <= 0x23FF)
+        or ord(ch) in (0xFE0F, 0x20E3)
+        for ch in text
+    )
+    if has_emoji_cp and "◈" not in text:
+        return {"name": text}
+    return None
 
 
 @app.route("/api/guild/<guild_id>/send-embed-roles", methods=["POST"])
@@ -1152,6 +1285,9 @@ def api_guild_send_embed_roles(guild_id):
     channel_id = payload.get("channel_id")
     embed_data = payload.get("embed_data", {})
     buttons = payload.get("buttons", [])
+    picker_type = str(payload.get("picker_type") or "buttons").lower()
+    select_placeholder = str(payload.get("select_placeholder") or "Choose your custom roles...")[:150]
+    select_mode = str(payload.get("select_mode") or "sync").lower()
     if not channel_id:
         return jsonify({"success": False, "error": "Missing channel ID"}), 400
 
@@ -1185,40 +1321,96 @@ def api_guild_send_embed_roles(guild_id):
             **({"icon_url": embed_data["footer_icon_url"]} if embed_data.get("footer_icon_url") else {}),
         }
 
-    style_map = {"primary": 1, "secondary": 2, "success": 3, "danger": 4, "link": 5}
+    style_map = {"primary": 1, "secondary": 2, "success": 3, "danger": 4, "link": 5, "accent": 3, "amber": 4}
     components = []
+    stored_items = []
     if buttons:
-        row_comps = []
-        for btn in buttons[:25]:
-            s_key = str(btn.get("style", "primary")).lower()
-            s_code = style_map.get(s_key, 1)
-            comp: Dict[str, Any] = {"type": 2, "style": s_code}
-            if btn.get("label"):
-                comp["label"] = btn["label"]
-            emoji_obj = _parse_button_emoji(btn.get("emoji"))
-            if emoji_obj:
-                comp["emoji"] = emoji_obj
-            if s_code == 5:
-                comp["url"] = btn.get("url") or "https://discord.com"
-            else:
-                comp["custom_id"] = f"selfrole:{btn.get('mode', 'toggle')}:{btn.get('role_id')}"
-            row_comps.append(comp)
-            if len(row_comps) == 5:
+        if picker_type == "select":
+            seen_roles = set()
+            options = []
+            for idx, btn in enumerate(buttons):
+                role_id = str(btn.get("role_id") or "").strip()
+                if not role_id or role_id in seen_roles:
+                    continue
+                seen_roles.add(role_id)
+                label = (str(btn.get("label") or "").strip() or f"Role {role_id}")[:100]
+                opt: Dict[str, Any] = {"label": label, "value": role_id}
+                emoji_obj = _parse_button_emoji(btn.get("emoji"))
+                if emoji_obj:
+                    opt["emoji"] = emoji_obj
+                if btn.get("description"):
+                    opt["description"] = str(btn["description"]).strip()[:100]
+                options.append(opt)
+                stored_items.append({"item": {**btn, "label": label, "idx": idx, "picker_type": "select"}, "prefix": "SELECT"})
+                if len(options) >= 25:
+                    break
+            if not options:
+                return jsonify({"success": False, "error": "Please select at least one role for the Role Picker dropdown."}), 400
+            min_vals = max(0, min(len(options), int(payload.get("select_min") or 0)))
+            raw_max = payload.get("select_max")
+            max_vals = len(options) if raw_max in (None, "", 0, "0") else max(1, min(len(options), int(raw_max)))
+            if max_vals < min_vals:
+                max_vals = min_vals
+            components.append({
+                "type": 1,
+                "components": [
+                    {
+                        "type": 3,
+                        "custom_id": f"selfrole_select:{select_mode}:{guild_id}",
+                        "placeholder": select_placeholder,
+                        "min_values": min_vals,
+                        "max_values": max_vals,
+                        "options": options,
+                    }
+                ],
+            })
+        else:
+            row_comps = []
+            seen_custom_ids = set()
+            for idx, btn in enumerate(buttons[:25]):
+                s_key = str(btn.get("style", "primary")).lower()
+                s_code = style_map.get(s_key, 1)
+                comp: Dict[str, Any] = {"type": 2, "style": s_code}
+                label = str(btn.get("label") or "").strip()
+                emoji_obj = _parse_button_emoji(btn.get("emoji"))
+                if emoji_obj:
+                    comp["emoji"] = emoji_obj
+                if s_code == 5:
+                    comp["url"] = btn.get("url") or "https://discord.com"
+                else:
+                    role_id = str(btn.get("role_id") or "").strip()
+                    if not role_id:
+                        continue
+                    base_cid = f"selfrole:{btn.get('mode', 'toggle')}:{role_id}"
+                    cid = f"{base_cid}:{idx}" if base_cid in seen_custom_ids else base_cid
+                    seen_custom_ids.add(cid)
+                    comp["custom_id"] = cid
+                    stored_items.append({"item": {**btn, "idx": idx}, "prefix": "BUTTON"})
+                if not label and not emoji_obj:
+                    label = "Open Link" if s_code == 5 else "Select Role"
+                if label:
+                    comp["label"] = label[:80]
+                row_comps.append(comp)
+                if len(row_comps) == 5:
+                    components.append({"type": 1, "components": row_comps})
+                    row_comps = []
+            if row_comps:
                 components.append({"type": 1, "components": row_comps})
-                row_comps = []
-        if row_comps:
-            components.append({"type": 1, "components": row_comps})
 
     try:
         sent_msg = discord_rest.send_message(str(channel_id), embeds=[embed], components=components or None)
         msg_id = str(sent_msg["id"])
-        for btn in buttons:
+        for entry in stored_items:
+            item = entry["item"]
+            r_id = str(item.get("role_id") or "").strip()
+            if not r_id:
+                continue
             db.table("reaction_roles").insert({
                 "guild_id": guild_id,
                 "channel_id": channel_id,
                 "message_id": msg_id,
-                "role_id": btn.get("role_id"),
-                "emoji": f"BUTTON:{json.dumps(btn)}",
+                "role_id": r_id,
+                "emoji": f"{entry['prefix']}:{json.dumps(item)}",
             }).execute()
         return jsonify({"success": True, "message": "Embed message sent successfully!", "message_id": msg_id}), 200
     except Exception as exc:
@@ -1597,7 +1789,9 @@ def api_guild_roles(guild_id):
     if err:
         return err
     try:
-        return jsonify(discord_rest.get_guild_roles(guild_id))
+        roles = discord_rest.get_guild_roles(guild_id)
+        custom_roles = [r for r in roles if r["id"] != str(guild_id) and not r.get("managed")]
+        return jsonify(custom_roles)
     except Exception as exc:
         if config.BYPASS_DISCORD:
             return jsonify([

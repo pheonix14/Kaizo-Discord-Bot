@@ -81,6 +81,7 @@ def get_guild_roles(guild_id: str) -> List[Dict[str, Any]]:
             "managed": bool(r.get("managed", False)),
             "position": int(r.get("position", 0)),
         })
+    roles.sort(key=lambda item: item["position"], reverse=True)
     return roles
 
 
@@ -95,6 +96,32 @@ def create_channel(guild_id: str, name: str, channel_type: int = 0, parent_id: O
 
 def edit_channel_name(channel_id: str, name: str) -> Dict[str, Any]:
     return _request("PATCH", f"/channels/{channel_id}", json_body={"name": name})
+
+
+def get_channel(channel_id: str) -> Dict[str, Any]:
+    return _request("GET", f"/channels/{channel_id}")
+
+
+def edit_channel_permissions(
+    channel_id: str,
+    target_id: str,
+    allow: int = 0,
+    deny: int = 0,
+    overwrite_type: int = 0,
+) -> None:
+    _request(
+        "PUT",
+        f"/channels/{channel_id}/permissions/{target_id}",
+        json_body={"allow": str(allow), "deny": str(deny), "type": overwrite_type},
+    )
+
+
+def get_channel_messages(channel_id: str, limit: int = 25) -> List[Dict[str, Any]]:
+    return _request("GET", f"/channels/{channel_id}/messages?limit={limit}") or []
+
+
+def delete_message(channel_id: str, message_id: str) -> None:
+    _request("DELETE", f"/channels/{channel_id}/messages/{message_id}")
 
 
 def delete_channel(channel_id: str) -> None:

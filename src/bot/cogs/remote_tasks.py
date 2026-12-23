@@ -235,6 +235,7 @@ class RemoteTasksCog(commands.Cog, name="RemoteTasks"):
             "stats_refresh_all": self._handle_stats_refresh,
             "create_mute_role": self._handle_create_mute_role,
             "stats_interval_val": self._handle_stats_interval,
+            "deploy_ticket_panel": self._handle_deploy_ticket_panel,
         }
         handler = handlers.get(action)
         if not handler:
@@ -249,6 +250,7 @@ class RemoteTasksCog(commands.Cog, name="RemoteTasks"):
             "stats_refresh_all": "Refreshing server stats...",
             "create_mute_role": "Configuring mute role...",
             "stats_interval_val": "Updating stats interval...",
+            "deploy_ticket_panel": "Locking ticket panel channel...",
         }
         try:
             await set_bot_activity(self.bot, status_labels[action], discord.ActivityType.playing)
@@ -529,6 +531,32 @@ class RemoteTasksCog(commands.Cog, name="RemoteTasks"):
             total=1,
             message=msg,
         )
+
+    async def _handle_deploy_ticket_panel(self, task_id: str, guild: discord.Guild, payload: Dict[str, Any]) -> None:
+        from src.bot.cogs.tickets import deploy_ticket_panel
+
+        settings = await asyncio.to_thread(db_client.get_guild_settings, str(guild.id))
+        merged = dict(settings)
+        if isinstance(payload, dict):
+            merged.update({k: v for k, v in payload.items() if v is not None})
+        bot_id = getattr(getattr(self.bot, "user", None), "id", None)
+        result = await deploy_ticket_panel(guild, merged, bot_user_id=bot_id)
+        if result.get("success"):
+            await asyncio.to_thread(
+                self._update_task,
+                task_id,
+                status="completed",
+                progress=1,
+                total=1,
+                message=f"Locked #{result.get('channel_name')} and posted Open Ticket button.",
+            )
+        else:
+            await asyncio.to_thread(
+                self._update_task,
+                task_id,
+                status="error",
+                message=result.get("error") or "Failed to deploy ticket panel.",
+            )
 
 
 async def setup(bot: commands.Bot):

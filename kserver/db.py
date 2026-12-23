@@ -71,7 +71,7 @@ def unpack_settings(settings: Dict[str, Any]) -> Dict[str, Any]:
         except Exception:
             warn_th = {}
     if isinstance(warn_th, dict):
-        for section in ("economy", "tempvc", "music", "automod"):
+        for section in ("economy", "tempvc", "music", "automod", "tickets"):
             sub = warn_th.get(section)
             if isinstance(sub, dict):
                 for k, v in sub.items():

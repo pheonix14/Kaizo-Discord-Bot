@@ -2018,7 +2018,7 @@
       <!-- 7. Tickets -->
       <div id="tickets" class="tab-content">
         <h2>Ticket <em>system</em></h2>
-        <p style="color: var(--text-muted); margin-bottom: 20px;">Set up support categories, support roles, and ticket panel messages.</p>
+        <p style="color: var(--text-muted); margin-bottom: 20px;">Select a ticket panel channel, support role, and category — saving automatically locks the panel channel and posts the <strong>Open Ticket</strong> button.</p>
         <div class="glass-panel">
           <form id="form-tickets" onsubmit="saveSettings(event, 'tickets')">
             <label class="switch" style="margin-bottom: 20px;">
@@ -2026,6 +2026,17 @@
               <span class="slider"></span>
               <span style="margin-left: 50px; color: white;">Enable Ticket System</span>
             </label>
+            <div class="form-group">
+              <label class="form-label">Ticket Panel Channel (Auto-Locked with Open Ticket Button)</label>
+              <select class="form-select" id="ticket_panel_channel" onchange="if (this.value) { const cb = document.getElementById('ticket_enabled'); if (cb && !cb.checked) cb.checked = true; }">
+                <option value="">-- Choose Ticket Panel Channel --</option>
+              </select>
+              <small style="display: block; margin-top: 6px; color: var(--text-muted);">Selecting and saving a channel locks member messaging in that channel and posts a persistent <strong>Open Ticket</strong> button.</small>
+            </div>
+            <div class="form-group">
+              <label class="form-label">Ticket Panel Message</label>
+              <textarea class="form-control" id="ticket_panel_message" rows="3" placeholder="Need help from our team? Click Open Ticket below to start a private support thread."></textarea>
+            </div>
             <div class="form-group">
               <label class="form-label">Ticket Category</label>
               <select class="form-select" id="ticket_category">
@@ -2043,11 +2054,17 @@
                 </div>
               </div>
             </div>
-            <div class="form-group">
-              <label class="form-label">Ticket Log Channel</label>
-              <select class="form-select" id="ticket_log_channel">
-                <option value="">-- Choose Log Channel --</option>
-              </select>
+            <div style="display: grid; grid-template-columns: 1fr 220px; gap: 15px;">
+              <div class="form-group">
+                <label class="form-label">Ticket Log Channel</label>
+                <select class="form-select" id="ticket_log_channel">
+                  <option value="">-- Choose Log Channel --</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">Max Open Tickets / User</label>
+                <input type="number" class="form-control" id="ticket_limit" min="1" max="10" value="1">
+              </div>
             </div>
             <button type="submit" class="btn btn-primary" style="margin-top: 10px;">Save Ticket Settings</button>
           </form>
@@ -2130,11 +2147,55 @@
                 </div>
                 
                 <div id="self_roles_section" style="display: none;">
-                  <p style="color: var(--text-muted); font-size: 0.85rem; margin-bottom: 15px;">Configure interactive buttons to let users self-assign roles.</p>
-                  <div id="buttons_list" style="display: flex; flex-direction: column; gap: 15px; margin-bottom: 15px;">
-                    <!-- Dynamic Button Configurations -->
+                  <p style="color: var(--text-muted); font-size: 0.85rem; margin-bottom: 12px;">Build interactive self-role buttons or a Discord custom role picker dropdown.</p>
+
+                  <div class="form-group" style="margin-bottom: 12px;">
+                    <label class="form-label" style="font-size: 0.78rem;">Role Picker Style</label>
+                    <select class="form-select" id="self_roles_picker_type" onchange="onSelfRolePickerTypeChange()">
+                      <option value="buttons">Interactive Role Buttons</option>
+                      <option value="select">Custom Role Picker Dropdown (Select Menu)</option>
+                    </select>
                   </div>
-                  <button type="button" class="btn btn-secondary" style="width: 100%; font-size: 10px; padding: 10px;" onclick="addSelfRoleButton()">+ Add Role Button</button>
+
+                  <div id="select_picker_options" style="display: none; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 12px; margin-bottom: 14px;">
+                    <div class="form-group" style="margin-bottom: 10px;">
+                      <label class="form-label" style="font-size: 0.75rem;">Dropdown Placeholder Text</label>
+                      <input type="text" class="form-control" id="self_roles_select_placeholder" value="Choose your custom roles..." placeholder="Choose your custom roles..." oninput="updateLiveEmbedPreview()">
+                    </div>
+                    <div style="display: grid; grid-template-columns: 1fr 140px; gap: 10px;">
+                      <div class="form-group" style="margin: 0;">
+                        <label class="form-label" style="font-size: 0.75rem;">Selection Mode</label>
+                        <select class="form-select" id="self_roles_select_mode">
+                          <option value="sync">Sync Checked Roles (Add &amp; Remove)</option>
+                          <option value="add">Add Selected Roles Only</option>
+                          <option value="remove">Remove Selected Roles Only</option>
+                        </select>
+                      </div>
+                      <div class="form-group" style="margin: 0;">
+                        <label class="form-label" style="font-size: 0.75rem;">Max Pickable</label>
+                        <input type="number" class="form-control" id="self_roles_select_max" min="0" max="25" placeholder="All">
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 14px; background: rgba(255,255,255,0.03); padding: 10px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.07);">
+                    <input type="text" class="form-control" id="new_self_role_name" placeholder="New custom role name..." style="flex: 1; padding: 8px 12px !important;">
+                    <input type="color" id="new_self_role_color" value="#0affe4" title="Role Color" style="width: 42px; height: 36px; border: none; background: transparent; cursor: pointer;">
+                    <button type="button" class="btn btn-secondary" id="btn-create-self-role" style="padding: 8px 12px; font-size: 10px; white-space: nowrap;" onclick="createRoleFromSelfRoles()">+ Create Role</button>
+                  </div>
+
+                  <div id="buttons_list" style="display: flex; flex-direction: column; gap: 15px; margin-bottom: 15px;">
+                    <!-- Dynamic Role Options -->
+                  </div>
+                  <button type="button" id="add-self-role-btn" class="btn btn-secondary" style="width: 100%; font-size: 10px; padding: 10px;" onclick="addSelfRoleButton()">+ Add Role Option</button>
+
+                  <div style="margin-top: 16px; border-top: 1px dashed rgba(255,255,255,0.1); padding-top: 12px;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                      <span style="font-size: 0.78rem; text-transform: uppercase; letter-spacing: 1px; color: var(--text-muted);">Saved Role Pickers</span>
+                      <button type="button" class="btn btn-secondary" style="padding: 4px 10px; font-size: 10px;" onclick="loadSavedSelfRoles()">Refresh</button>
+                    </div>
+                    <div id="saved_self_roles_list" style="display: flex; flex-direction: column; gap: 6px; font-size: 0.82rem; color: var(--text-muted);">No saved role pickers loaded yet.</div>
+                  </div>
                 </div>
               </div>
 
@@ -3073,14 +3134,16 @@
         if (target === 'settings') {
           ensureBotSettingsRoles();
         }
-        if (target === 'moderation' || target === 'leveling' || target === 'tickets' || target === 'customcmd' || target === 'giveaways') {
+        if (target === 'moderation' || target === 'leveling' || target === 'tickets' || target === 'customcmd' || target === 'giveaways' || target === 'reaction') {
           if (activeLayoutData && activeLayoutData.roles && activeLayoutData.roles.length > 0) {
             if (target === 'moderation') populateModerationDropdowns(activeLayoutData.roles);
             if (target === 'leveling') populateLevelingRolesDropdowns(activeLayoutData.roles);
             if (target === 'tickets') populateTicketsDropdowns(activeLayoutData.roles);
             if (target === 'customcmd') populateCustomCommandsRoles(activeLayoutData.roles);
             if (target === 'giveaways') populateGiveawayRolesSelect(activeLayoutData.roles);
+            if (target === 'reaction') populateSelfRolesDropdowns(activeLayoutData.roles);
           }
+          if (target === 'reaction') loadSavedSelfRoles();
         }
         if (target === 'music-settings') {
           if (activeLayoutData && activeLayoutData.roles) {
@@ -4038,12 +4101,184 @@
     }
 
     // ── EMBED & SELF ROLES LOGIC ─────────────────────────────────────────────
+    function escapeRoleHtml(str) {
+      return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function getCustomRolesList(roles) {
+      const src = roles || (activeLayoutData && activeLayoutData.roles) || [];
+      return src.filter(r => r && r.id && r.name !== '@everyone' && !r.managed);
+    }
+
+    function populateSelfRolesDropdowns(roles) {
+      const roleList = getCustomRolesList(roles);
+      document.querySelectorAll('#buttons_list .btn-role').forEach(selectEl => {
+        const prevVal = selectEl.value;
+        selectEl.innerHTML = roleList.length > 0
+          ? '<option value="">-- Choose Role --</option>'
+          : '<option value="">-- No Custom Roles Found --</option>';
+        roleList.forEach(r => {
+          const opt = document.createElement('option');
+          opt.value = r.id;
+          opt.textContent = r.name;
+          selectEl.appendChild(opt);
+        });
+        if (prevVal) selectEl.value = prevVal;
+      });
+    }
+
+    function refreshAllRoleDropdowns(roles) {
+      const roleList = getCustomRolesList(roles);
+      populateLevelingRolesDropdowns(roleList);
+      populateTicketsDropdowns(roleList);
+      populateCustomCommandsRoles(roleList);
+      populateGiveawayRolesSelect(roleList);
+      populateModerationDropdowns(roleList);
+      populateBotSettingsRoles(roleList);
+      populateSelfRolesDropdowns(roleList);
+      const bulkRoleSelect = document.getElementById('bulk_role_id');
+      if (bulkRoleSelect) {
+        const oldBulk = bulkRoleSelect.value;
+        bulkRoleSelect.innerHTML = '<option value="">-- Select Role --</option>';
+        roleList.forEach(role => {
+          const opt = document.createElement('option');
+          opt.value = role.id;
+          opt.innerText = role.name;
+          opt.dataset.color = role.color || '#99aab5';
+          bulkRoleSelect.appendChild(opt);
+        });
+        if (oldBulk) bulkRoleSelect.value = oldBulk;
+      }
+    }
+
+    async function createRoleFromSelfRoles() {
+      const nameInput = document.getElementById('new_self_role_name');
+      const colorInput = document.getElementById('new_self_role_color');
+      const roleName = (nameInput?.value || '').trim();
+      const roleColor = colorInput?.value || '#0affe4';
+      if (!roleName) {
+        showToast('Please enter a custom role name.', 'error');
+        return;
+      }
+      const btn = document.getElementById('btn-create-self-role');
+      const orig = btn.innerHTML;
+      btn.innerHTML = 'Creating...';
+      btn.disabled = true;
+      try {
+        const res = await fetch(`/api/guild/${guildId}/server-action`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'create_role', role_name: roleName, role_color: roleColor })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success && data.role) {
+          showToast(`Custom role "${data.role.name}" ready!`, 'success');
+          if (nameInput) nameInput.value = '';
+          if (!activeLayoutData) activeLayoutData = { roles: [], categories: [] };
+          if (!activeLayoutData.roles) activeLayoutData.roles = [];
+          const idx = activeLayoutData.roles.findIndex(r => r.id === data.role.id || r.name.toLowerCase() === data.role.name.toLowerCase());
+          if (idx > -1) activeLayoutData.roles[idx] = data.role;
+          else activeLayoutData.roles.unshift(data.role);
+          refreshAllRoleDropdowns(activeLayoutData.roles);
+          const cards = document.querySelectorAll('#buttons_list .btn-role');
+          if (cards.length > 0 && !cards[cards.length - 1].value) {
+            cards[cards.length - 1].value = data.role.id;
+            updateLiveEmbedPreview();
+          }
+        } else {
+          showToast(data.error || 'Failed to create role.', 'error');
+        }
+      } catch (e) {
+        showToast('Network error creating role.', 'error');
+      } finally {
+        btn.innerHTML = orig;
+        btn.disabled = false;
+      }
+    }
+
+    function onSelfRolePickerTypeChange() {
+      const pickerType = document.getElementById('self_roles_picker_type')?.value || 'buttons';
+      const selectOpts = document.getElementById('select_picker_options');
+      if (selectOpts) selectOpts.style.display = (pickerType === 'select') ? 'block' : 'none';
+      const addBtn = document.getElementById('add-self-role-btn');
+      if (addBtn) addBtn.innerText = (pickerType === 'select') ? '+ Add Role Option' : '+ Add Role Button';
+      document.querySelectorAll('#buttons_list .btn-config-card').forEach(card => {
+        const styleGroup = card.querySelector('.btn-style-group');
+        const modeGroup = card.querySelector('.btn-mode-group');
+        const urlGroup = card.querySelector('.btn-url-group');
+        const roleGroup = card.querySelector('.btn-role-group');
+        if (pickerType === 'select') {
+          if (styleGroup) styleGroup.style.display = 'none';
+          if (modeGroup) modeGroup.style.display = 'none';
+          if (urlGroup) urlGroup.style.display = 'none';
+          if (roleGroup) roleGroup.style.display = 'block';
+        } else {
+          if (styleGroup) styleGroup.style.display = 'block';
+          onButtonStyleChange(card.id);
+        }
+      });
+      updateLiveEmbedPreview();
+    }
+
+    async function loadSavedSelfRoles() {
+      const listEl = document.getElementById('saved_self_roles_list');
+      if (!listEl || typeof guildId === 'undefined') return;
+      try {
+        const res = await fetch(`/api/guild/${guildId}/reaction_roles`);
+        const data = await res.json().catch(() => ({}));
+        const items = data.items || [];
+        if (!items.length) {
+          listEl.innerHTML = 'No saved self-role entries yet.';
+          return;
+        }
+        listEl.innerHTML = items.slice(0, 15).map(item => {
+          let label = item.emoji || '';
+          if (label.startsWith('BUTTON:') || label.startsWith('SELECT:')) {
+            const prefix = label.startsWith('SELECT:') ? 'Dropdown' : 'Button';
+            try {
+              const cfg = JSON.parse(label.slice(label.indexOf(':') + 1));
+              label = `[${prefix}] ${cfg.label || item.role_id}`;
+            } catch (_) {
+              label = `[${prefix}] Role ${item.role_id}`;
+            }
+          }
+          const roleObj = getCustomRolesList().find(r => r.id === String(item.role_id));
+          const roleName = roleObj ? `@${roleObj.name}` : `Role ${item.role_id}`;
+          return `<div style="display:flex; justify-content:space-between; align-items:center; background:rgba(255,255,255,0.04); padding:6px 10px; border-radius:6px;">
+            <span><strong>${escapeRoleHtml(label)}</strong> → <span style="color:var(--c2);">${escapeRoleHtml(roleName)}</span></span>
+            <button type="button" class="btn btn-secondary" style="padding:3px 8px; font-size:10px;" onclick="deleteSavedSelfRole('${escapeRoleHtml(item.id)}')">Delete</button>
+          </div>`;
+        }).join('');
+      } catch (_) {}
+    }
+
+    async function deleteSavedSelfRole(entryId) {
+      if (!entryId) return;
+      try {
+        const res = await fetch(`/api/guild/${guildId}/reaction_roles/${encodeURIComponent(entryId)}`, { method: 'DELETE' });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.success) {
+          showToast('Removed saved role picker entry.', 'success');
+          loadSavedSelfRoles();
+        } else {
+          showToast(data.error || 'Failed to delete entry.', 'error');
+        }
+      } catch (_) {
+        showToast('Network error deleting entry.', 'error');
+      }
+    }
+
     function toggleSelfRolesSection() {
       const enabled = document.getElementById('enable_self_roles').checked;
       document.getElementById('self_roles_section').style.display = enabled ? 'block' : 'none';
       const previewWrapper = document.getElementById('preview_buttons_wrapper');
       if (previewWrapper) {
          previewWrapper.style.display = enabled ? 'flex' : 'none';
+      }
+      if (enabled) {
+        populateSelfRolesDropdowns();
+        onSelfRolePickerTypeChange();
+        loadSavedSelfRoles();
       }
       updateLiveEmbedPreview();
     }
@@ -4056,8 +4291,8 @@
       buttonCounter++;
       const btnId = `btn_cfg_${buttonCounter}`;
       
-      const rolesOptions = (activeLayoutData && activeLayoutData.roles) ? 
-        activeLayoutData.roles.map(r => `<option value="${r.id}">${r.name}</option>`).join('') : '';
+      const rolesList = getCustomRolesList();
+      const rolesOptions = rolesList.map(r => `<option value="${r.id}">${escapeRoleHtml(r.name)}</option>`).join('');
       
       const card = document.createElement('div');
       card.id = btnId;
@@ -4069,10 +4304,10 @@
       card.style.background = 'rgba(0,0,0,0.3)';
       
       card.innerHTML = `
-        <button type="button" class="btn-remove" style="position: absolute; top: 12px; right: 12px; background: none; border: none; color: var(--c1); font-weight: bold; cursor: pointer; font-size: 14px;" onclick="removeSelfRoleButton('${btnId}')"></button>
+        <button type="button" class="btn-remove" title="Remove role option" aria-label="Remove role option" style="position: absolute; top: 10px; right: 12px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); border-radius: 4px; padding: 2px 7px; color: var(--c1); font-weight: bold; cursor: pointer; font-size: 13px;" onclick="removeSelfRoleButton('${btnId}')">✕</button>
         
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
-          <div class="form-group" style="margin: 0;">
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; padding-right: 26px;">
+          <div class="form-group btn-style-group" style="margin: 0;">
             <label class="form-label" style="font-size: 0.72rem; letter-spacing: 1px;">Button Style</label>
             <select class="form-select btn-style" style="padding: 8px 12px !important;" onchange="onButtonStyleChange('${btnId}')" required>
               <option value="primary">Primary (Blue)</option>
@@ -4087,14 +4322,14 @@
           
           <div class="form-group" style="margin: 0;">
             <label class="form-label" style="font-size: 0.72rem; letter-spacing: 1px;">Label Text</label>
-            <input type="text" class="form-control btn-label" style="padding: 8px 12px !important;" placeholder="e.g. Verify Me" oninput="updateLiveEmbedPreview()">
+            <input type="text" class="form-control btn-label" style="padding: 8px 12px !important;" placeholder="e.g. Gamer Role" oninput="updateLiveEmbedPreview()">
           </div>
         </div>
 
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;">
           <div class="form-group" style="margin: 0;">
             <label class="form-label" style="font-size: 0.72rem; letter-spacing: 1px;">Emoji Symbol (Optional)</label>
-            <input type="text" class="form-control btn-emoji" style="padding: 8px 12px !important;" placeholder="e.g. ◈" oninput="updateLiveEmbedPreview()">
+            <input type="text" class="form-control btn-emoji" style="padding: 8px 12px !important;" placeholder="e.g. 🎮" oninput="updateLiveEmbedPreview()">
           </div>
           
           <div class="form-group btn-role-group" style="margin: 0;">
@@ -4122,7 +4357,16 @@
       `;
       
       container.appendChild(card);
-      updateLiveEmbedPreview();
+      if (rolesList.length === 0 && typeof guildId !== 'undefined') {
+        fetch(`/api/guild/${guildId}/roles`).then(r => r.ok ? r.json() : []).then(fresh => {
+          if (fresh && fresh.length) {
+            if (!activeLayoutData) activeLayoutData = { roles: fresh, categories: [] };
+            else activeLayoutData.roles = fresh;
+            refreshAllRoleDropdowns(fresh);
+          }
+        }).catch(() => {});
+      }
+      onSelfRolePickerTypeChange();
     }
 
     function removeSelfRoleButton(id) {
@@ -4260,9 +4504,10 @@
          }
       }
       
-      // Render Buttons
+      // Render Buttons or Dropdown Role Picker preview
       const previewButtonsWrapper = document.getElementById('preview_buttons_wrapper');
       const enableSelfRoles = document.getElementById('enable_self_roles')?.checked;
+      const pickerType = document.getElementById('self_roles_picker_type')?.value || 'buttons';
       
       if (previewButtonsWrapper) {
          previewButtonsWrapper.innerHTML = '';
@@ -4270,19 +4515,27 @@
             const btnCards = document.querySelectorAll('#buttons_list .btn-config-card');
             if (btnCards.length > 0) {
                previewButtonsWrapper.style.display = 'flex';
-               btnCards.forEach(card => {
-                  const style = card.querySelector('.btn-style').value;
-                  const label = card.querySelector('.btn-label').value || 'Button';
-                  const emoji = card.querySelector('.btn-emoji').value;
-                  
-                  let emojiHtml = emoji ? `<span style="font-size:14px; margin-right: 4px;">${emoji}</span>` : '';
-                  let linkIconHtml = style === 'link' ? '<span style="font-size:11px; margin-left: 4px; opacity: 0.7;">↗</span>' : '';
-                  
-                  const btnPreview = document.createElement('div');
-                  btnPreview.className = `discord-btn discord-btn-${style}`;
-                  btnPreview.innerHTML = `${emojiHtml}<span>${label}</span>${linkIconHtml}`;
-                  previewButtonsWrapper.appendChild(btnPreview);
-               });
+               if (pickerType === 'select') {
+                  const placeholder = document.getElementById('self_roles_select_placeholder')?.value || 'Choose your custom roles...';
+                  const selPreview = document.createElement('div');
+                  selPreview.style.cssText = 'width:100%; max-width:520px; background:#1e1f22; border:1px solid #3f4147; border-radius:4px; padding:10px 12px; color:#b5bac1; font-size:0.85rem; display:flex; justify-content:space-between; align-items:center;';
+                  selPreview.innerHTML = `<span>${escapeRoleHtml(placeholder)} (${btnCards.length} role${btnCards.length === 1 ? '' : 's'})</span><span>▾</span>`;
+                  previewButtonsWrapper.appendChild(selPreview);
+               } else {
+                  btnCards.forEach(card => {
+                     const style = card.querySelector('.btn-style').value;
+                     const label = card.querySelector('.btn-label').value || 'Button';
+                     const emoji = card.querySelector('.btn-emoji').value;
+                     
+                     let emojiHtml = emoji ? `<span style="font-size:14px; margin-right: 4px;">${escapeRoleHtml(emoji)}</span>` : '';
+                     let linkIconHtml = style === 'link' ? '<span style="font-size:11px; margin-left: 4px; opacity: 0.7;">↗</span>' : '';
+                     
+                     const btnPreview = document.createElement('div');
+                     btnPreview.className = `discord-btn discord-btn-${style}`;
+                     btnPreview.innerHTML = `${emojiHtml}<span>${escapeRoleHtml(label)}</span>${linkIconHtml}`;
+                     previewButtonsWrapper.appendChild(btnPreview);
+                  });
+               }
             } else {
                previewButtonsWrapper.style.display = 'none';
             }
@@ -4348,6 +4601,10 @@
       
       const buttons = [];
       const enableSelfRoles = document.getElementById('enable_self_roles').checked;
+      const pickerType = document.getElementById('self_roles_picker_type')?.value || 'buttons';
+      const selectPlaceholder = document.getElementById('self_roles_select_placeholder')?.value || 'Choose your custom roles...';
+      const selectMode = document.getElementById('self_roles_select_mode')?.value || 'sync';
+      const selectMax = parseInt(document.getElementById('self_roles_select_max')?.value || '0') || 0;
       
       if (enableSelfRoles) {
          const btnCards = document.querySelectorAll('#buttons_list .btn-config-card');
@@ -4357,7 +4614,7 @@
             const label = card.querySelector('.btn-label').value;
             const emoji = card.querySelector('.btn-emoji').value;
             
-            if (style === 'link') {
+            if (pickerType !== 'select' && style === 'link') {
                const url = card.querySelector('.btn-url').value;
                if (!url) {
                   showToast('Please specify a URL link for the button.', 'error');
@@ -4365,13 +4622,15 @@
                }
                buttons.push({ style, label, emoji, url });
             } else {
-               const roleId = card.querySelector('.btn-role').value;
+               const roleSelectEl = card.querySelector('.btn-role');
+               const roleId = roleSelectEl.value;
                const mode = card.querySelector('.btn-mode').value;
                if (!roleId) {
-                  showToast('Please select a role for the interactive button.', 'error');
+                  showToast('Please select a role for each interactive role option.', 'error');
                   return;
                }
-               buttons.push({ style, label, emoji, role_id: roleId, mode });
+               const fallbackLabel = roleSelectEl.options[roleSelectEl.selectedIndex]?.text || '';
+               buttons.push({ style, label: label || fallbackLabel, emoji, role_id: roleId, mode });
             }
          }
       }
@@ -4379,6 +4638,10 @@
       const payload = {
          channel_id: channelId,
          embed_data: embedData,
+         picker_type: pickerType,
+         select_placeholder: selectPlaceholder,
+         select_mode: selectMode,
+         select_max: selectMax,
          buttons: buttons
       };
       
@@ -4395,7 +4658,8 @@
          });
          const data = await res.json().catch(() => ({}));
          if (res.ok && data.success) {
-            showToast('Embed and buttons sent successfully!', 'success');
+            showToast('Role picker / embed sent successfully!', 'success');
+            loadSavedSelfRoles();
          } else {
             showToast(data.error || 'Failed to send message.', 'error');
          }
@@ -4442,12 +4706,7 @@
 
         // Now populate all dropdowns with this data
         const layoutRoles = activeLayoutData.roles;
-        populateLevelingRolesDropdowns(layoutRoles);
-        populateTicketsDropdowns(layoutRoles);
-        populateCustomCommandsRoles(layoutRoles);
-        populateGiveawayRolesSelect(layoutRoles);
-        populateModerationDropdowns(layoutRoles);
-        populateBotSettingsRoles(layoutRoles);
+        refreshAllRoleDropdowns(layoutRoles);
         await populateMusicDropdowns(layoutRoles);
         populateStatsDropdowns();
         populateTempVCDropdowns();
@@ -4624,15 +4883,10 @@
           });
           if (editorContainer) editorContainer.innerHTML = html;
           
-          // Re-trigger live preview so role options populate inside card buttons
+          // Re-trigger live preview and refresh all dropdowns
           updateLiveEmbedPreview();
           handleTargetChannelChange();
-          populateLevelingRolesDropdowns(roles);
-          populateTicketsDropdowns(roles);
-          populateCustomCommandsRoles(roles);
-          populateGiveawayRolesSelect(roles);
-          populateModerationDropdowns(roles);
-          populateBotSettingsRoles(roles);
+          refreshAllRoleDropdowns(roles);
           await populateMusicDropdowns(roles);
           populateStatsDropdowns();
           populateTempVCDropdowns();
@@ -6748,6 +7002,25 @@
         if (oldVal) ticketCategorySelect.value = oldVal;
       }
 
+      const ticketPanelSelect = document.getElementById('ticket_panel_channel');
+      if (ticketPanelSelect) {
+        const oldVal = ticketPanelSelect.value;
+        ticketPanelSelect.innerHTML = '<option value="">-- Choose Ticket Panel Channel --</option>';
+        if (activeLayoutData && activeLayoutData.categories) {
+          activeLayoutData.categories.forEach(cat => {
+            cat.channels.forEach(chan => {
+              if (chan.type === 'text') {
+                const opt = document.createElement('option');
+                opt.value = chan.id;
+                opt.innerText = `# ${chan.name} (${cat.name})`;
+                ticketPanelSelect.appendChild(opt);
+              }
+            });
+          });
+        }
+        if (oldVal) ticketPanelSelect.value = oldVal;
+      }
+
       const ticketLogSelect = document.getElementById('ticket_log_channel');
       if (ticketLogSelect) {
         const oldVal = ticketLogSelect.value;
@@ -6784,32 +7057,17 @@
             showToast(`Support role "${data.role.name}" loaded successfully!`, 'success');
             
             // Check if role already exists in activeLayoutData.roles
-            if (activeLayoutData) {
-               if (!activeLayoutData.roles) activeLayoutData.roles = [];
-               const existingIdx = activeLayoutData.roles.findIndex(r => r.id === data.role.id || r.name.toLowerCase() === data.role.name.toLowerCase());
-               if (existingIdx > -1) {
-                  activeLayoutData.roles[existingIdx] = data.role; // Update
-               } else {
-                  activeLayoutData.roles.push(data.role); // Append
-               }
+            if (!activeLayoutData) activeLayoutData = { roles: [], categories: [] };
+            if (!activeLayoutData.roles) activeLayoutData.roles = [];
+            const existingIdx = activeLayoutData.roles.findIndex(r => r.id === data.role.id || r.name.toLowerCase() === data.role.name.toLowerCase());
+            if (existingIdx > -1) {
+               activeLayoutData.roles[existingIdx] = data.role; // Update
+            } else {
+               activeLayoutData.roles.unshift(data.role); // Append at top
             }
             
             // Refresh all dropdowns
-            populateTicketsDropdowns(activeLayoutData.roles);
-            populateLevelingRolesDropdowns(activeLayoutData.roles);
-            
-            const bulkRoleSelect = document.getElementById('bulk_role_id');
-            if (bulkRoleSelect) {
-               // Rebuild bulk role options
-               bulkRoleSelect.innerHTML = '<option value="">-- Select Role --</option>';
-               activeLayoutData.roles.forEach(role => {
-                  const opt = document.createElement('option');
-                  opt.value = role.id;
-                  opt.innerText = role.name;
-                  opt.dataset.color = role.color;
-                  bulkRoleSelect.appendChild(opt);
-               });
-            }
+            refreshAllRoleDropdowns(activeLayoutData.roles);
             
             // Select this role in the support role dropdown
             const ticketRoleSelect = document.getElementById('ticket_support_role');
@@ -7108,23 +7366,12 @@
           nameInput.value = '';
 
           // Append new role to activeLayoutData
-          if (activeLayoutData) {
-            if (!activeLayoutData.roles) activeLayoutData.roles = [];
-            activeLayoutData.roles.push(data.role);
-          }
+          if (!activeLayoutData) activeLayoutData = { roles: [], categories: [] };
+          if (!activeLayoutData.roles) activeLayoutData.roles = [];
+          activeLayoutData.roles.unshift(data.role);
 
           // Re-populate all dropdowns on the page
-          populateLevelingRolesDropdowns(activeLayoutData.roles);
-
-          // Update other role dropdowns (like bulk role select)
-          const bulkRoleSelect = document.getElementById('bulk_role_id');
-          if (bulkRoleSelect) {
-             const opt = document.createElement('option');
-             opt.value = data.role.id;
-             opt.innerText = data.role.name;
-             opt.dataset.color = data.role.color;
-             bulkRoleSelect.appendChild(opt);
-          }
+          refreshAllRoleDropdowns(activeLayoutData.roles);
         } else {
           showToast(data.error || 'Failed to create role.', 'error');
         }
