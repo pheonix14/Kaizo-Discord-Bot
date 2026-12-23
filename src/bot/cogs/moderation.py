@@ -1,7 +1,98 @@
-import discord
-from discord.ext import commands
-from discord import app_commands
 import datetime
+import re
+from typing import List, Optional, Tuple
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+
+_THREAD_STATE_MAP = {
+    "off": (False, "OFF (disabled)", 0xEF4444),
+    "disable": (False, "OFF (disabled)", 0xEF4444),
+    "disabled": (False, "OFF (disabled)", 0xEF4444),
+    "false": (False, "OFF (disabled)", 0xEF4444),
+    "no": (False, "OFF (disabled)", 0xEF4444),
+    "lock": (False, "OFF (disabled)", 0xEF4444),
+    "on": (True, "ON (enabled)", 0x10B981),
+    "enable": (True, "ON (enabled)", 0x10B981),
+    "enabled": (True, "ON (enabled)", 0x10B981),
+    "true": (True, "ON (enabled)", 0x10B981),
+    "yes": (True, "ON (enabled)", 0x10B981),
+    "allow": (True, "ON (enabled)", 0x10B981),
+    "unlock": (True, "ON (enabled)", 0x10B981),
+    "reset": (None, "RESET (default)", 0x3498DB),
+    "default": (None, "RESET (default)", 0x3498DB),
+    "inherit": (None, "RESET (default)", 0x3498DB),
+}
+
+
+def _thread_capable_channels(guild: discord.Guild) -> List[discord.abc.GuildChannel]:
+    candidates: List[discord.abc.GuildChannel] = []
+    seen = set()
+    for ch in list(getattr(guild, "text_channels", None) or []) + list(getattr(guild, "forums", None) or []):
+        cid = getattr(ch, "id", None)
+        if cid not in seen:
+            seen.add(cid)
+            candidates.append(ch)
+    if not candidates:
+        for ch in getattr(guild, "channels", None) or []:
+            if isinstance(ch, (discord.TextChannel, discord.ForumChannel)):
+                candidates.append(ch)
+    return candidates
+
+
+def _resolve_thread_targets(
+    guild: discord.Guild,
+    ctx_channel: discord.abc.GuildChannel,
+    raw_target: str,
+) -> Tuple[List[discord.abc.GuildChannel], Optional[str]]:
+    cleaned = (raw_target or "").strip()
+    if not cleaned or cleaned.lower() in ("here", "this", "current"):
+        return [ctx_channel], None
+
+    if cleaned.lower() in ("all", "*", "server"):
+        targets = _thread_capable_channels(guild)
+        if not targets:
+            return [], "No text or forum channels found in this server."
+        return targets, None
+
+    mention_match = re.match(r"^<#(\d+)>$", cleaned)
+    id_str = mention_match.group(1) if mention_match else (cleaned if cleaned.isdigit() else None)
+    all_candidates = _thread_capable_channels(guild)
+
+    if id_str:
+        cid = int(id_str)
+        ch = guild.get_channel(cid) if hasattr(guild, "get_channel") else None
+        if ch is None:
+            ch = next((c for c in all_candidates if getattr(c, "id", None) == cid), None)
+        if ch is None or isinstance(ch, discord.CategoryChannel):
+            return [], f"Channel with ID `{id_str}` was not found or does not support threads."
+        return [ch], None
+
+    name_q = cleaned.lstrip("#").strip().lower()
+    exact = [c for c in all_candidates if (getattr(c, "name", "") or "").lower() == name_q]
+    if exact:
+        return [exact[0]], None
+
+    # Support matching stylized/prefixed channel names like "◈-rules-and-menu" when queried as "rules-and-menu" or "rules and menu"
+    norm_q = re.sub(r"[^a-z0-9]+", "", name_q)
+    partial = [
+        c for c in all_candidates
+        if name_q in (getattr(c, "name", "") or "").lower()
+        or (norm_q and norm_q in re.sub(r"[^a-z0-9]+", "", (getattr(c, "name", "") or "").lower()))
+    ]
+    if len(partial) == 1:
+        return [partial[0]], None
+    if len(partial) > 1:
+        # Prefer exact suffix match on alphanumeric form, otherwise report ambiguity clearly
+        exact_norm = [c for c in partial if re.sub(r"[^a-z0-9]+", "", (getattr(c, "name", "") or "").lower()) == norm_q]
+        if exact_norm:
+            return [exact_norm[0]], None
+        names = ", ".join(f"`#{c.name}`" for c in partial[:5])
+        return [], f"Multiple channels matched `{cleaned}`: {names}. Please pass `#channel` or its ID."
+
+    return [], f"Could not find a text or forum channel matching `{cleaned}`."
 
 class ModerationHelpView(discord.ui.View):
     def __init__(self, author_id: int):
@@ -37,6 +128,7 @@ class ModerationHelpView(discord.ui.View):
                     {"name": "• purge <amount>", "value": "Delete multiple messages in the channel (max 100).\n*Permissions Required:* `Manage Messages` or Admin/Mod role.\n*Usage:* `.purge 50` or `/purge amount:50`"},
                     {"name": "• lock", "value": "Lock the current channel to prevent members from sending messages.\n*Permissions Required:* `Manage Channels` or Admin role.\n*Usage:* `.lock` or `/lock`"},
                     {"name": "• unlock", "value": "Unlock the current channel.\n*Permissions Required:* `Manage Channels` or Admin role.\n*Usage:* `.unlock` or `/unlock`"},
+                    {"name": "• threads <off|on|reset> [all|#channel|name|id]", "value": "Disable, enable, or reset public/private threads and thread messaging across all channels or a specific channel.\n*Permissions Required:* `Manage Channels` or Admin role.\n*Usage:* `.threads off all`, `.threads off general`, `.threads off 123456789`"},
                     {"name": "• slowmode <seconds>", "value": "Set a slowmode delay for the current channel.\n*Permissions Required:* `Manage Channels` or Admin role.\n*Usage:* `.slowmode 5` or `/slowmode seconds:5`"}
                 ]
             },
@@ -200,6 +292,85 @@ class ModerationCog(commands.Cog, name="Moderation"):
         overwrite.send_messages = None
         await ctx.channel.set_permissions(ctx.guild.default_role, overwrite=overwrite)
         await ctx.send(embed=discord.Embed(description="[UNLOCKED] Channel unlocked.", color=discord.Color.green()))
+
+    @commands.hybrid_command(
+        name="threads",
+        aliases=["thread"],
+        description="Turn threads off, on, or reset for all channels or a specific channel name/ID.",
+    )
+    @commands.has_permissions(manage_channels=True)
+    @app_commands.describe(
+        state="Turn threads off, on, or reset to server defaults",
+        target="Pass 'all', a channel mention, channel name, or channel ID (defaults to current channel)",
+    )
+    @app_commands.choices(
+        state=[
+            app_commands.Choice(name="off", value="off"),
+            app_commands.Choice(name="on", value="on"),
+            app_commands.Choice(name="reset", value="reset"),
+        ]
+    )
+    async def threads_cmd(self, ctx: commands.Context, state: str = "off", *, target: str = ""):
+        if not ctx.guild:
+            return
+        if not ctx.guild.me.guild_permissions.manage_channels:
+            return await ctx.send("❌ I need `Manage Channels` permission to update thread settings.")
+
+        state_key = (state or "").strip().lower()
+        target_str = (target or "").strip()
+        if state_key not in _THREAD_STATE_MAP and target_str.lower() in _THREAD_STATE_MAP:
+            state_key, target_str = target_str.lower(), state.strip()
+
+        if state_key not in _THREAD_STATE_MAP:
+            return await ctx.send(
+                "❌ Usage: `.threads <off|on|reset> [all | #channel | channelname | channel_id]`"
+            )
+
+        perm_val, state_label, color_val = _THREAD_STATE_MAP[state_key]
+        targets, err_msg = _resolve_thread_targets(ctx.guild, ctx.channel, target_str)
+        if err_msg:
+            return await ctx.send(f"❌ {err_msg}")
+
+        if getattr(ctx, "interaction", None) and not ctx.interaction.response.is_done():
+            await ctx.defer()
+
+        updated: List[discord.abc.GuildChannel] = []
+        failed: List[str] = []
+        reason = f"Threads {state_key} by {ctx.author}"
+        for ch in targets:
+            try:
+                overwrite = ch.overwrites_for(ctx.guild.default_role)
+                overwrite.create_public_threads = perm_val
+                overwrite.create_private_threads = perm_val
+                overwrite.send_messages_in_threads = perm_val
+                await ch.set_permissions(ctx.guild.default_role, overwrite=overwrite, reason=reason)
+                updated.append(ch)
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                failed.append(f"`#{getattr(ch, 'name', ch.id)}` ({exc.__class__.__name__})")
+
+        scope_desc = (
+            f"Updated threads to **{state_label}** across **{len(updated)}** channel(s)."
+            if len(targets) > 1
+            else (
+                f"Threads set to **{state_label}** in {updated[0].mention}."
+                if updated
+                else "No channels were updated."
+            )
+        )
+        embed = discord.Embed(
+            title="🧵 Thread Permissions Updated",
+            description=scope_desc,
+            color=color_val,
+        )
+        embed.add_field(
+            name="Permissions Changed (`@everyone`)",
+            value="• Create Public Threads\n• Create Private Threads\n• Send Messages in Threads",
+            inline=False,
+        )
+        if failed:
+            embed.add_field(name=f"Skipped ({len(failed)})", value=", ".join(failed[:8]), inline=False)
+
+        await ctx.send(embed=embed)
 
     @commands.hybrid_command(name="slowmode", description="Set the slowmode delay for the channel.")
     @commands.has_permissions(manage_channels=True)
